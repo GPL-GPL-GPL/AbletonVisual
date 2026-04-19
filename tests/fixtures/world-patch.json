@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "name": "Late-night drift",
+  "macroDefaults": {
+    "intensity": 0.82,
+    "evolveRate": 0.6,
+    "density": 0.74,
+    "colorBias": 0.48,
+    "cameraEnergy": 0.42
+  },
+  "evolutionSeed": 24031989,
+  "paletteFamily": "aurora",
+  "cameraMode": "orbit",
+  "enabledLayers": {
+    "core": true,
+    "orbitals": true,
+    "atmosphere": true,
+    "accents": true
+  }
+}
