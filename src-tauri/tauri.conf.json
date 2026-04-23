@@ -1,19 +1,19 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "v2",
+  "productName": "AbletonVisual",
   "version": "0.1.0",
-  "identifier": "com.gabeb.v2",
+  "identifier": "com.gabeb.abletonvisual",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "node tools/dev-vite.mjs",
     "beforeBuildCommand": "npm run build",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:9120",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "v2",
+        "title": "AbletonVisual",
         "width": 1540,
         "height": 920,
         "minWidth": 1100,

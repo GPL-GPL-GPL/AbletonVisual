@@ -1,4 +1,4 @@
 [[permission]]
 identifier = "allow-get-engine-snapshot"
-description = "Enables the get_engine_snapshot command for the v2 desktop frontend."
+description = "Enables the get_engine_snapshot command for the AbletonVisual desktop frontend."
 commands.allow = ["get_engine_snapshot"]

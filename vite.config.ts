@@ -1,9 +1,11 @@
 import { defineConfig } from "vite";
 
+const VITE_PORT = Number(process.env.AV_VITE_PORT) || 9120;
+
 export default defineConfig({
   server: {
     host: "127.0.0.1",
-    port: 1420,
+    port: VITE_PORT,
     strictPort: true
   },
   build: {

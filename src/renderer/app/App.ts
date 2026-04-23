@@ -1,20 +1,21 @@
-import { defaultEngineSnapshot, defaultModuleFrame, defaultPatch, defaultWorldFrame } from "./defaults";
+import { behaviorRegistry } from "./behaviors";
+import { buildBindingDiagnostics } from "./bindingDiagnostics";
+import { CURRENT_SCHEMA, defaultEngineSnapshot, defaultPatch, defaultWorldFrame } from "./defaults";
 import { SnapshotStore } from "./SnapshotStore";
 import type {
+  BehaviorKey,
+  Binding,
+  BindingActivation,
+  BindingStatusSummary,
   EngineSnapshot,
   MasterControls,
-  ModuleFrame,
-  ModuleKey,
-  ModuleSettings,
-  RouteResolutionSummary,
-  RouteConnection,
   WorldFrame,
   WorldPatch
 } from "./types";
-import { buildRouteDiagnostics } from "./routeDiagnostics";
 import { createSignalBridge } from "../bridge/tauriBridge";
+import { DebugOverlay } from "../ui/DebugOverlay";
 import { Hud } from "../ui/Hud";
-import { ModuleEngine } from "../world/ModuleEngine";
+import { BindingEngine } from "../world/BindingEngine";
 import { WorldComposer } from "../world/WorldComposer";
 import { WorldScene } from "../world/WorldScene";
 
@@ -25,16 +26,17 @@ export class App {
   private readonly bridge = createSignalBridge();
   private readonly store = new SnapshotStore();
   private readonly world = new WorldScene();
-  private readonly moduleEngine = new ModuleEngine();
+  private readonly bindingEngine = new BindingEngine();
   private composer = new WorldComposer(defaultPatch.paletteSeed);
   private readonly hud: Hud;
+  private readonly debugOverlay = new DebugOverlay();
   private snapshot: EngineSnapshot = defaultEngineSnapshot;
-  private moduleFrame: ModuleFrame = defaultModuleFrame;
   private worldFrame: WorldFrame = defaultWorldFrame;
+  private activations: BindingActivation[] = [];
   private workingPatch: WorldPatch = this.loadWorkingPatch();
-  private routeDiagnostics: RouteResolutionSummary = buildRouteDiagnostics(defaultPatch, defaultEngineSnapshot);
+  private diagnostics: BindingStatusSummary = buildBindingDiagnostics(this.workingPatch, defaultEngineSnapshot);
   private lastAnimationMs = 0;
-  private lastHudRenderMs = 0;
+  private lastStructureKey = "";
   private engineUnlisten: (() => void) | null = null;
   private snapshotPollHandle: number | null = null;
   private bridgeState = {
@@ -50,29 +52,64 @@ export class App {
     this.root.appendChild(this.world.element);
     this.hud = new Hud({
       updateMaster: (key, value) => this.updateMaster(key, value),
-      updateModule: (key, patch) => this.updateModule(key, patch),
-      addRoute: (moduleKey) => this.addRoute(moduleKey),
-      updateRoute: (routeId, patch) => this.updateRoute(routeId, patch),
-      removeRoute: (routeId) => this.removeRoute(routeId),
+      addBinding: (laneName, behaviorKey) => this.addBinding(laneName, behaviorKey),
+      updateBinding: (bindingId, patch) => this.updateBinding(bindingId, patch),
+      removeBinding: (bindingId) => this.removeBinding(bindingId),
       saveSnapshot: (name) => this.saveSnapshot(name),
-      loadSnapshot: (name) => this.loadSnapshot(name)
-    });
-    this.root.appendChild(this.hud.element);
-
-    window.addEventListener("keydown", (event) => {
-      if (event.key.toLowerCase() === "d") {
-        this.hud.toggleSection("inspector", true);
+      loadSnapshot: (name) => this.loadSnapshot(name),
+      deleteSnapshot: (name) => this.deleteSnapshot(name),
+      discoverLanes: () => {
+        void this.bridge.discoverLanes();
       }
     });
+    this.root.appendChild(this.hud.element);
+    this.root.appendChild(this.debugOverlay.element);
+
+    window.addEventListener("keydown", (event) => {
+      if (isFormElement(event.target)) {
+        return;
+      }
+      if (event.key === "F12") {
+        event.preventDefault();
+        this.debugOverlay.toggle();
+        return;
+      }
+      if (event.key.toLowerCase() === "d" && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        this.hud.toggleInspector();
+        return;
+      }
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "r") {
+        event.preventDefault();
+        void this.bridge.discoverLanes();
+        return;
+      }
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "l") {
+        event.preventDefault();
+        this.dumpManualSnapshot();
+        return;
+      }
+    });
+  }
+
+  private dumpManualSnapshot() {
+    const payload = this.buildInspectorText();
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `abletonvisual-snapshot-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   }
 
   async start() {
     if (!this.store.load(WORKING_PATCH_NAME)) {
       this.persistWorkingPatch();
     }
-
     await this.attachBridge();
-    this.renderHud(true);
+    this.renderHud();
     this.animate(performance.now());
   }
 
@@ -92,6 +129,7 @@ export class App {
       this.bridgeState.listenerActive = true;
       this.bridgeState.lastSnapshotMs = Date.now();
       this.bridgeState.lastError = null;
+      this.maybeRenderFromSnapshot();
     }).then((unlisten) => {
       this.engineUnlisten = unlisten;
       this.bridgeState.listenerActive = true;
@@ -106,6 +144,7 @@ export class App {
       this.snapshot = await this.bridge.getEngineSnapshot();
       this.bridgeState.lastSnapshotMs = Date.now();
       this.bridgeState.lastError = null;
+      this.maybeRenderFromSnapshot();
     } catch (error) {
       if (source === "initial") {
         this.snapshot = defaultEngineSnapshot;
@@ -114,7 +153,27 @@ export class App {
     }
   }
 
-  private loadWorkingPatch() {
+  private computeStructureKey(snapshot: EngineSnapshot): string {
+    const lanes = snapshot.lanes
+      .map((lane) =>
+        [lane.info.laneName, lane.info.role, lane.info.connected ? "1" : "0", lane.info.trackName ?? ""].join("|")
+      )
+      .sort()
+      .join(";");
+    const transport = `${snapshot.transport.isPlaying ? "1" : "0"}|${snapshot.transport.sectionName ?? ""}`;
+    return `${lanes}@${transport}`;
+  }
+
+  private maybeRenderFromSnapshot() {
+    const key = this.computeStructureKey(this.snapshot);
+    if (key === this.lastStructureKey) {
+      return;
+    }
+    this.lastStructureKey = key;
+    this.renderHud();
+  }
+
+  private loadWorkingPatch(): WorldPatch {
     const stored = this.store.load(WORKING_PATCH_NAME);
     if (stored) {
       return structuredClone(stored);
@@ -123,7 +182,7 @@ export class App {
   }
 
   private persistWorkingPatch() {
-    this.store.save({ ...this.workingPatch, name: WORKING_PATCH_NAME });
+    this.store.save({ ...this.workingPatch, name: WORKING_PATCH_NAME, schema: CURRENT_SCHEMA });
   }
 
   private updateMaster(key: keyof MasterControls, value: number) {
@@ -135,106 +194,85 @@ export class App {
       }
     };
     this.persistWorkingPatch();
-    this.renderHud(true);
+    this.renderHud();
   }
 
-  private updateModule(key: ModuleKey, patch: Partial<ModuleSettings>) {
+  private addBinding(laneName: string, behaviorKey: BehaviorKey) {
+    const definition = behaviorRegistry[behaviorKey];
+    const binding: Binding = {
+      id: crypto.randomUUID(),
+      laneName,
+      behaviorKey,
+      color: definition.defaultColor,
+      sensitivity: 1.0,
+      decayMs: definition.defaultDecayMs,
+      beatDivision: 1
+    };
     this.workingPatch = {
       ...this.workingPatch,
-      modules: {
-        ...this.workingPatch.modules,
-        [key]: {
-          ...this.workingPatch.modules[key],
-          ...patch
-        }
-      }
+      bindings: [...this.workingPatch.bindings, binding]
     };
     this.persistWorkingPatch();
-    this.renderHud(true);
+    this.renderHud();
   }
 
-  private addRoute(targetModule: ModuleKey) {
-    const preferredLane = preferredLaneName(this.snapshot);
-    const sourceSignal = targetModule === "pulse"
-      ? "hit"
-      : targetModule === "aura"
-        ? "sustain"
-        : targetModule === "camera"
-          ? "bass"
-          : targetModule === "palette"
-            ? "centroid"
-            : targetModule === "particles"
-              ? "highMid"
-              : "presence";
-    const mode = targetModule === "pulse" ? "event" : targetModule === "aura" ? "gate" : "continuous";
-
+  private updateBinding(bindingId: string, patch: Partial<Binding>) {
     this.workingPatch = {
       ...this.workingPatch,
-      routes: [
-        ...this.workingPatch.routes,
-        {
-          id: crypto.randomUUID(),
-          sourceLane: preferredLane,
-          sourceSignal,
-          targetModule,
-          amount: 0.8,
-          smoothing: 0.4,
-          mode
-        }
-      ]
-    };
-    this.persistWorkingPatch();
-    this.renderHud(true);
-  }
-
-  private updateRoute(routeId: string, patch: Partial<RouteConnection>) {
-    this.workingPatch = {
-      ...this.workingPatch,
-      routes: this.workingPatch.routes.map((route) =>
-        route.id === routeId ? { ...route, ...patch } : route
+      bindings: this.workingPatch.bindings.map((binding) =>
+        binding.id === bindingId ? { ...binding, ...patch } : binding
       )
     };
     this.persistWorkingPatch();
-    this.renderHud(true);
+    this.renderHud();
   }
 
-  private removeRoute(routeId: string) {
+  private removeBinding(bindingId: string) {
     this.workingPatch = {
       ...this.workingPatch,
-      routes: this.workingPatch.routes.filter((route) => route.id !== routeId)
+      bindings: this.workingPatch.bindings.filter((binding) => binding.id !== bindingId)
     };
     this.persistWorkingPatch();
-    this.renderHud(true);
+    this.renderHud();
   }
 
   private saveSnapshot(name: string) {
     const trimmed = name.trim();
-    if (!trimmed) {
+    if (!trimmed || trimmed === WORKING_PATCH_NAME) {
       return;
     }
     this.store.save({
       ...structuredClone(this.workingPatch),
-      name: trimmed
+      name: trimmed,
+      schema: CURRENT_SCHEMA
     });
-    this.renderHud(true);
+    this.renderHud();
   }
 
   private loadSnapshot(name: string) {
-    const snapshot = this.store.load(name);
-    if (!snapshot) {
+    const stored = this.store.load(name);
+    if (!stored) {
       return;
     }
     this.workingPatch = {
-      ...structuredClone(snapshot),
+      ...structuredClone(stored),
       name: WORKING_PATCH_NAME
     };
-    this.moduleEngine.reset();
+    this.bindingEngine.reset();
     this.composer = new WorldComposer(this.workingPatch.paletteSeed);
     this.persistWorkingPatch();
-    this.renderHud(true);
+    this.renderHud();
   }
 
-  private buildInspectorText() {
+  private deleteSnapshot(name: string) {
+    if (name === WORKING_PATCH_NAME) {
+      return;
+    }
+    this.store.delete(name);
+    this.renderHud();
+  }
+
+  private buildInspectorText(): string {
     return JSON.stringify(
       {
         bridge: {
@@ -249,54 +287,24 @@ export class App {
           frame: lane.frame,
           recentEvents: lane.recentEvents.slice(-6)
         })),
-        debug: {
-          packetCount: this.snapshot.debug.packetCount,
-          laneCount: this.snapshot.debug.laneCount,
-          connectedLaneCount: this.snapshot.debug.connectedLaneCount,
-          laneFrameCount: this.snapshot.debug.laneFrameCount,
-          laneEventCount: this.snapshot.debug.laneEventCount,
-          registerCount: this.snapshot.debug.registerCount,
-          lastSender: this.snapshot.debug.lastSender,
-          lastPacketMs: this.snapshot.debug.lastPacketMs,
-          lastRegistration: this.snapshot.debug.lastRegistration,
-          lastLaneEvent: this.snapshot.debug.lastLaneEvent
-        },
-        routing: {
-          activeMasterLane: this.routeDiagnostics.activeMasterLaneName,
-          unresolvedCount: this.routeDiagnostics.unresolvedCount,
-          warningCount: this.routeDiagnostics.warningCount,
-          entries: this.routeDiagnostics.entries.map((entry) => ({
-            routeId: entry.routeId,
-            targetModule: entry.targetModule,
-            requestedLane: entry.requestedLane,
-            resolvedLaneName: entry.resolvedLaneName,
-            resolutionKind: entry.resolutionKind,
-            warning: entry.warning
-          }))
-        },
-        modules: this.moduleFrame,
+        debug: this.snapshot.debug,
+        diagnostics: this.diagnostics,
+        activations: this.activations,
         world: this.worldFrame,
-        patch: this.workingPatch,
-        recentDebug: this.snapshot.debug.events.slice(-18)
+        patch: this.workingPatch
       },
       null,
       2
     );
   }
 
-  private renderHud(force = false, now = performance.now()) {
-    if (!force && now - this.lastHudRenderMs < 90) {
-      return;
-    }
-    this.lastHudRenderMs = now;
-    this.routeDiagnostics = buildRouteDiagnostics(this.workingPatch, this.snapshot);
+  private renderHud() {
+    this.diagnostics = buildBindingDiagnostics(this.workingPatch, this.snapshot);
     this.hud.render({
       snapshot: this.snapshot,
       patch: this.workingPatch,
-      moduleFrame: this.moduleFrame,
-      worldFrame: this.worldFrame,
       snapshots: this.store.list().filter((patch) => patch.name !== WORKING_PATCH_NAME),
-      routeDiagnostics: this.routeDiagnostics,
+      diagnostics: this.diagnostics,
       inspectorText: this.buildInspectorText()
     });
   }
@@ -305,18 +313,20 @@ export class App {
     const dt = Math.min(0.05, Math.max(1 / 120, (now - this.lastAnimationMs) / 1000 || 1 / 60));
     this.lastAnimationMs = now;
 
-    this.moduleFrame = this.moduleEngine.update(this.snapshot, this.workingPatch, dt);
-    this.worldFrame = this.composer.update(this.snapshot, this.workingPatch, this.moduleFrame, dt);
-    this.world.tick(this.worldFrame, this.moduleFrame, this.snapshot);
-    this.renderHud(false, now);
+    this.activations = this.bindingEngine.update(this.snapshot, this.workingPatch, dt);
+    this.worldFrame = this.composer.update(this.snapshot, this.workingPatch, this.activations, dt);
+    const decayByBinding = new Map(this.workingPatch.bindings.map((b) => [b.id, b.decayMs]));
+    this.world.tick(this.worldFrame, this.activations, this.snapshot, decayByBinding);
+    this.debugOverlay.tick(this.snapshot, this.workingPatch, this.activations);
 
     requestAnimationFrame(this.animate);
   };
 }
 
-function preferredLaneName(snapshot: EngineSnapshot) {
-  return snapshot.lanes.find((lane) => lane.info.role === "master" && lane.info.connected)?.info.laneName
-    ?? snapshot.lanes.find((lane) => lane.info.connected)?.info.laneName
-    ?? snapshot.lanes[0]?.info.laneName
-    ?? "Master";
+function isFormElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }

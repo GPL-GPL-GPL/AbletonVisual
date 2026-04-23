@@ -1,10 +1,10 @@
-# v2
+# AbletonVisual
 
-`v2` is a fresh Tauri desktop shell for a multi-lane Max-for-Live-first visual engine.
+AbletonVisual is a Tauri desktop shell for a multi-lane Max-for-Live-first visual engine.
 It combines:
 
 - A Rust lane registry and OSC receiver on `127.0.0.1:7777`
-- One Max for Live audio effect device that can run on any Ableton track as a named lane
+- Max for Live audio effect devices (see [abletonvisual-m4l](https://github.com/GPL-GPL-GPL/abletonvisual-m4l)) that run on any Ableton track as named lanes
 - A routing-driven renderer with six visual modules:
   - `Pulse`
   - `Aura`
@@ -35,28 +35,16 @@ cd src-tauri
 cargo test
 ```
 
-## Max for Live
-
-```bash
-npm run build:m4l
-```
-
-That packages the lane sender device into `max-for-live/package/v2-sync-sender/`.
-
-- `max-for-live/src/` is the editable source patch and sender script.
-- `max-for-live/package/v2-sync-sender/` is the generated distribution bundle from `npm run build:m4l`.
-- `builds/` is local scratch space for ad hoc binaries and debug output and should remain untracked.
-
 ## OSC Contract
 
-The desktop app listens for lane OSC on `127.0.0.1:7777`:
+The desktop app listens for lane OSC on `127.0.0.1:7777`. See [abletonvisual-m4l](https://github.com/GPL-GPL-GPL/abletonvisual-m4l) for the M4L devices that implement this protocol.
 
-- `/v2/lane/register laneName role trackName`
-- `/v2/lane/frame laneName level rms peak sub bass lowMid highMid presence air centroid flux gate sustain`
-- `/v2/lane/event laneName type strength`
-- `/v2/master/transport bpm isPlaying beatPhase barPhase`
-- `/v2/master/section sectionName sectionProgress`
-- `/v2/debug laneName level message`
+- `/av/lane/register laneName role trackName`
+- `/av/lane/frame laneName level rms peak sub bass lowMid highMid presence air centroid flux gate sustain`
+- `/av/lane/event laneName type strength`
+- `/av/master/transport bpm isPlaying beatPhase barPhase`
+- `/av/master/section sectionName sectionProgress`
+- `/av/debug laneName level message`
 
 `role` is `lane` or `master`. Only the master lane emits transport and section metadata.
 

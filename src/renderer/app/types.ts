@@ -1,29 +1,8 @@
 export type LaneRole = "lane" | "master";
 export type LaneEventType = "attack" | "release" | "hit";
-export type ModuleKey = "pulse" | "aura" | "bloom" | "particles" | "camera" | "palette";
-export type ConnectionMode = "continuous" | "event" | "gate";
-export type SourceSignal =
-  | "level"
-  | "rms"
-  | "peak"
-  | "sub"
-  | "bass"
-  | "lowMid"
-  | "highMid"
-  | "presence"
-  | "air"
-  | "centroid"
-  | "flux"
-  | "gate"
-  | "sustain"
-  | "attack"
-  | "release"
-  | "hit"
-  | "beatPhase"
-  | "barPhase"
-  | "sectionProgress";
 
 export interface LaneInfo {
+  laneId: string;
   laneName: string;
   role: LaneRole;
   trackName: string;
@@ -32,7 +11,7 @@ export interface LaneInfo {
 }
 
 export interface LaneFrame {
-  laneName: string;
+  laneId: string;
   timestampMs: number;
   level: number;
   rms: number;
@@ -50,7 +29,7 @@ export interface LaneFrame {
 }
 
 export interface LaneEvent {
-  laneName: string;
+  laneId: string;
   timestampMs: number;
   type: LaneEventType;
   strength: number;
@@ -92,111 +71,107 @@ export interface LaneSnapshot {
   recentEvents: LaneEvent[];
 }
 
+export interface SessionSnapshot {
+  state: "idle" | "listening" | "welcomed" | "streaming" | "degraded";
+  sessionId: string;
+  schemaVersion: number;
+  peer: string | null;
+  rejectReason: string | null;
+  legacyMode: boolean;
+  lastHelloMs: number | null;
+  lastWelcomeMs: number | null;
+}
+
+export interface PerfSnapshot {
+  snapshotHz: number;
+  eventsPerSec: number;
+  packetsPerSec: number;
+  parseOkCount: number;
+  parseErrCount: number;
+}
+
 export interface EngineSnapshot {
   lanes: LaneSnapshot[];
   transport: TransportFrame;
   debug: DebugSnapshot;
+  session: SessionSnapshot;
+  perf: PerfSnapshot;
   timestampMs: number;
 }
 
-export interface RouteConnection {
+export type BehaviorKey =
+  | "ringEmanator"
+  | "softFlutter"
+  | "glowHalo"
+  | "bloomBreath"
+  | "bassPush"
+  | "hueDrift";
+
+export type BeatDivision = 1 | 2 | 4 | 8 | 16;
+
+export interface Binding {
   id: string;
-  sourceLane: string;
-  sourceSignal: SourceSignal;
-  targetModule: ModuleKey;
-  amount: number;
-  smoothing: number;
-  mode: ConnectionMode;
+  laneName: string;
+  behaviorKey: BehaviorKey;
+  color: string;
+  sensitivity: number;
+  decayMs: number;
+  beatDivision: BeatDivision;
 }
 
-export type RouteResolutionKind =
-  | "exact"
-  | "master"
-  | "connectedFallback"
-  | "registeredFallback"
-  | "missingLane"
-  | "noLanes";
+export type BindingStatusKind = "active" | "idle" | "missingLane" | "masterLane";
 
-export interface RouteStatusEntry {
-  routeId: string;
-  targetModule: ModuleKey;
-  requestedLane: string;
-  resolvedLaneName: string | null;
-  resolutionKind: RouteResolutionKind;
-  summary: string;
-  warning: string | null;
+export interface BindingStatus {
+  bindingId: string;
+  kind: BindingStatusKind;
+  note: string | null;
 }
 
-export interface RouteResolutionSummary {
-  hasActiveMasterLane: boolean;
-  activeMasterLaneName: string | null;
-  unresolvedCount: number;
+export interface BindingStatusSummary {
+  entries: BindingStatus[];
   warningCount: number;
-  entries: RouteStatusEntry[];
 }
 
-export interface ModuleSettings {
-  enabled: boolean;
-  amount: number;
-  bias: number;
-  release: number;
+export interface BindingTrigger {
+  timestampMs: number;
+  strength: number;
 }
 
-export type ModuleSettingsMap = Record<ModuleKey, ModuleSettings>;
+export interface BindingActivation {
+  bindingId: string;
+  behaviorKey: BehaviorKey;
+  laneName: string;
+  sensitivity: number;
+  color: string;
+  value: number;
+  accent: number;
+  hitCount: number;
+  trigger: BindingTrigger | null;
+}
 
 export interface MasterControls {
-  sceneSmoothing: number;
-  globalIntensity: number;
-  moduleGlue: number;
-  releaseSoftness: number;
-  evolutionSpeedCeiling: number;
-  densityCeiling: number;
-  sceneBlend: number;
+  intensity: number;
 }
 
 export interface WorldPatch {
-  version: number;
+  schema: number;
   name: string;
   worldSeed: number;
   paletteSeed: number;
   master: MasterControls;
-  modules: ModuleSettingsMap;
-  routes: RouteConnection[];
-}
-
-export interface ModuleSummary {
-  key: ModuleKey;
-  enabled: boolean;
-  energy: number;
-  primary: number;
-  accent: number;
-  connectionCount: number;
-}
-
-export interface ModuleFrame {
-  pulse: { energy: number; hit: number; flare: number; connectionCount: number; enabled: boolean };
-  aura: { energy: number; sustain: number; release: number; connectionCount: number; enabled: boolean };
-  bloom: { energy: number; shimmer: number; connectionCount: number; enabled: boolean };
-  particles: { energy: number; sparkle: number; density: number; connectionCount: number; enabled: boolean };
-  camera: { energy: number; punch: number; connectionCount: number; enabled: boolean };
-  palette: { energy: number; hueShift: number; warmth: number; contrast: number; connectionCount: number; enabled: boolean };
-  summaries: ModuleSummary[];
+  bindings: Binding[];
 }
 
 export interface WorldFrame {
   time: number;
   hueBase: number;
   hueAccent: number;
-  pulse: number;
   aura: number;
   bloom: number;
+  particleFlutter: number;
   particleDensity: number;
-  particleSparkle: number;
+  cameraPush: number;
   cameraOrbit: number;
-  cameraPunch: number;
-  contour: number;
-  contrast: number;
-  blend: number;
   idle: number;
   sectionBlend: number;
 }

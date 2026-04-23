@@ -1,646 +1,644 @@
-import { moduleOptions, sourceSignalOptions } from "../app/defaults";
+import { behaviorList, behaviorRegistry } from "../app/behaviors";
 import type {
+  BehaviorKey,
+  BeatDivision,
+  Binding,
+  BindingStatusSummary,
   EngineSnapshot,
+  LaneInfo,
   MasterControls,
-  ModuleFrame,
-  ModuleKey,
-  ModuleSettings,
-  RouteResolutionSummary,
-  RouteStatusEntry,
-  RouteConnection,
-  WorldFrame,
   WorldPatch
 } from "../app/types";
 
-export type HudSectionKey = "overview" | "lanes" | "modules" | "routing" | "master" | "snapshots" | "inspector";
-
-interface HudCallbacks {
+export interface HudCallbacks {
   updateMaster: (key: keyof MasterControls, value: number) => void;
-  updateModule: (key: ModuleKey, patch: Partial<ModuleSettings>) => void;
-  addRoute: (moduleKey: ModuleKey) => void;
-  updateRoute: (routeId: string, patch: Partial<RouteConnection>) => void;
-  removeRoute: (routeId: string) => void;
+  addBinding: (laneName: string, behaviorKey: BehaviorKey) => void;
+  updateBinding: (bindingId: string, patch: Partial<Binding>) => void;
+  removeBinding: (bindingId: string) => void;
   saveSnapshot: (name: string) => void;
   loadSnapshot: (name: string) => void;
+  deleteSnapshot: (name: string) => void;
+  discoverLanes: () => void;
 }
 
-interface HudRenderModel {
+const DISCOVERY_WAIT_MS = 1200;
+const PICKER_OPEN_ATTR = "data-picker-open";
+const BEAT_DIVISIONS: BeatDivision[] = [1, 2, 4, 8, 16];
+
+export interface HudRenderState {
   snapshot: EngineSnapshot;
   patch: WorldPatch;
-  moduleFrame: ModuleFrame;
-  worldFrame: WorldFrame;
   snapshots: WorldPatch[];
-  routeDiagnostics: RouteResolutionSummary;
+  diagnostics: BindingStatusSummary;
   inspectorText: string;
 }
 
-const masterFields: Array<{ key: keyof MasterControls; label: string; min: number; max: number; step: number }> = [
-  { key: "sceneSmoothing", label: "Scene smoothing", min: 0, max: 1, step: 0.01 },
-  { key: "globalIntensity", label: "Global intensity", min: 0, max: 1.5, step: 0.01 },
-  { key: "moduleGlue", label: "Module glue", min: 0, max: 1, step: 0.01 },
-  { key: "releaseSoftness", label: "Release softness", min: 0, max: 1, step: 0.01 },
-  { key: "evolutionSpeedCeiling", label: "Evolution ceiling", min: 0, max: 1, step: 0.01 },
-  { key: "densityCeiling", label: "Density ceiling", min: 0, max: 1, step: 0.01 },
-  { key: "sceneBlend", label: "Scene blend", min: 0, max: 1, step: 0.01 }
-];
-
-const moduleFieldMeta: Array<{ key: keyof ModuleSettings; label: string; min?: number; max?: number; step?: number }> = [
-  { key: "enabled", label: "Enabled" },
-  { key: "amount", label: "Amount", min: 0, max: 1.5, step: 0.01 },
-  { key: "bias", label: "Bias", min: -0.5, max: 0.75, step: 0.01 },
-  { key: "release", label: "Release", min: 0, max: 1, step: 0.01 }
-];
-
 export class Hud {
-  readonly element: HTMLDivElement;
+  readonly element: HTMLElement;
 
-  private readonly sections = new Map<HudSectionKey, HTMLDetailsElement>();
-  private readonly summaries = new Map<HudSectionKey, HTMLSpanElement>();
-  private readonly containers = new Map<string, HTMLElement>();
-  private selectedSnapshotName = "";
-  private currentModel: HudRenderModel | null = null;
+  private readonly drawer: HTMLElement;
+  private readonly masterSection: HTMLElement;
+  private readonly lanesSection: HTMLElement;
+  private readonly snapshotsSection: HTMLElement;
+  private readonly inspectorSection: HTMLElement;
+
+  private masterKey = "";
+  private lanesKey = "";
+  private snapshotsKey = "";
+  private inspectorOpen = false;
+  private state: HudRenderState | null = null;
+  private discovering = false;
+  private discoveringTimeout: number | null = null;
 
   constructor(private readonly callbacks: HudCallbacks) {
-    this.element = document.createElement("div");
+    this.element = document.createElement("aside");
     this.element.className = "hud-shell";
-    this.element.innerHTML = `
-      ${sectionTemplate("overview", "Overview", "Waiting for lanes")}
-      ${sectionTemplate("lanes", "Lanes", "No lanes connected")}
-      ${sectionTemplate("modules", "Modules", "Six modules ready")}
-      ${sectionTemplate("routing", "Routing", "No routes yet")}
-      ${sectionTemplate("master", "Master", "Global controls")}
-      ${sectionTemplate("snapshots", "Snapshots", "No saved snapshots")}
-      ${sectionTemplate("inspector", "Inspector", "No debug yet")}
-    `;
 
-    for (const key of ["overview", "lanes", "modules", "routing", "master", "snapshots", "inspector"] as HudSectionKey[]) {
-      this.sections.set(key, this.element.querySelector(`[data-section="${key}"]`) as HTMLDetailsElement);
-      this.summaries.set(key, this.element.querySelector(`[data-section-summary="${key}"]`) as HTMLSpanElement);
-      this.containers.set(key, this.element.querySelector(`[data-section-body="${key}"]`) as HTMLElement);
-    }
+    const handle = document.createElement("button");
+    handle.className = "hud-handle";
+    handle.type = "button";
+    handle.textContent = "Drawer";
+    handle.addEventListener("click", () => {
+      this.element.classList.toggle("hud-collapsed");
+    });
+    this.element.appendChild(handle);
 
-    this.sections.get("overview")!.open = true;
-    this.sections.get("lanes")!.open = true;
-    this.sections.get("modules")!.open = true;
+    this.drawer = document.createElement("div");
+    this.drawer.className = "hud-drawer";
+    this.element.appendChild(this.drawer);
 
-    this.element.addEventListener("input", (event) => this.handleInput(event));
-    this.element.addEventListener("change", (event) => this.handleInput(event));
-    this.element.addEventListener("click", (event) => this.handleClick(event));
+    this.masterSection = createSection("Master");
+    this.lanesSection = createSection("Lanes & Bindings");
+    this.snapshotsSection = createSection("Snapshots");
+    this.inspectorSection = createSection("Inspector");
+    this.inspectorSection.classList.add("hud-section-inspector");
+    this.inspectorSection.style.display = "none";
+
+    this.drawer.append(this.masterSection, this.lanesSection, this.snapshotsSection, this.inspectorSection);
   }
 
-  render(model: HudRenderModel) {
-    this.currentModel = model;
-    const laneNames = laneOptions(model);
-    this.renderOverview(model);
-    this.renderLanes(model);
-    this.renderModules(model);
-    this.renderRouting(model, laneNames);
-    this.renderMaster(model);
-    this.renderSnapshots(model);
-    this.renderInspector(model);
-  }
-
-  toggleSection(section: HudSectionKey, scrollIntoView = false) {
-    const details = this.sections.get(section);
-    if (!details) {
-      return;
-    }
-    details.open = !details.open;
-    if (details.open && scrollIntoView) {
-      details.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  toggleInspector(force?: boolean) {
+    this.inspectorOpen = force ?? !this.inspectorOpen;
+    this.inspectorSection.style.display = this.inspectorOpen ? "" : "none";
+    if (this.inspectorOpen && this.state) {
+      this.renderInspector(this.state);
     }
   }
 
-  private renderOverview(model: HudRenderModel) {
-    const connectedLanes = model.snapshot.lanes.filter((lane) => lane.info.connected);
-    const bpmLabel = model.snapshot.transport.bpm ? `${Math.round(model.snapshot.transport.bpm)} BPM` : "No BPM";
-    const sectionName = model.snapshot.transport.sectionName ?? "No section";
-    this.setSummary(
-      "overview",
-      `${connectedLanes.length} live lanes • ${bpmLabel} • ${sectionName}`
-    );
-    this.containers.get("overview")!.innerHTML = `
-      <div class="hud-brand">
-        <div class="eyebrow">v2 lane engine</div>
-        <h1>One world. Many named lanes.</h1>
-        <p>Each Max for Live device becomes a lane. Routes feed six visual modules that deform the same evolving world.</p>
-      </div>
-      ${model.routeDiagnostics.warningCount > 0 && model.snapshot.lanes.length > 0
-        ? `<div class="status-line warn">${escapeHtml(routeWarningSummary(model.routeDiagnostics))}</div>`
-        : ""}
-      <div class="overview-grid">
-        ${overviewStat("Connected lanes", String(connectedLanes.length))}
-        ${overviewStat("Transport", model.snapshot.transport.isPlaying ? "Playing" : "Stopped")}
-        ${overviewStat("Section", sectionName)}
-        ${overviewStat("Packets", String(model.snapshot.debug.packetCount))}
-        ${overviewStat("World pulse", model.worldFrame.pulse.toFixed(2))}
-        ${overviewStat("Particle density", model.worldFrame.particleDensity.toFixed(2))}
-      </div>
-    `;
+  render(state: HudRenderState) {
+    this.state = state;
+    const masterKey = `${state.patch.master.intensity}`;
+    if (masterKey !== this.masterKey) {
+      this.masterKey = masterKey;
+      this.renderMaster(state);
+    } else {
+      this.refreshMasterReadout(state);
+    }
+
+    const lanesKey = computeLanesKey(state);
+    if (lanesKey !== this.lanesKey) {
+      this.lanesKey = lanesKey;
+      this.renderLanes(state);
+    }
+
+    const snapshotsKey = computeSnapshotsKey(state);
+    if (snapshotsKey !== this.snapshotsKey) {
+      this.snapshotsKey = snapshotsKey;
+      this.renderSnapshots(state);
+    }
+
+    if (this.inspectorOpen) {
+      this.renderInspector(state);
+    }
   }
 
-  private renderLanes(model: HudRenderModel) {
-    const lanes = model.snapshot.lanes;
-    const connectedCount = lanes.filter((lane) => lane.info.connected).length;
-    this.setSummary("lanes", `${connectedCount}/${lanes.length || 0} connected • ${model.snapshot.debug.lastSender ?? "no sender"}`);
-    this.containers.get("lanes")!.innerHTML = lanes.length === 0
-      ? `<div class="empty-state">No lanes have registered yet. Load the Max for Live device on one or more Ableton tracks.</div>`
-      : lanes.map((lane) => renderLaneCard(lane)).join("");
-  }
+  private renderMaster(state: HudRenderState) {
+    const body = sectionBody(this.masterSection);
+    body.replaceChildren();
 
-  private renderModules(model: HudRenderModel) {
-    this.setSummary(
-      "modules",
-      model.moduleFrame.summaries
-        .map((summary) => `${labelForModule(summary.key)} ${summary.energy.toFixed(2)}`)
-        .join(" • ")
-    );
+    const intro = document.createElement("p");
+    intro.className = "hud-hint";
+    intro.textContent =
+      "Global intensity multiplier. Each binding's own sensitivity and decay live on the binding.";
+    body.appendChild(intro);
 
-    this.containers.get("modules")!.innerHTML = moduleOptions
-      .map((key) => {
-        const settings = model.patch.modules[key];
-        const summary = model.moduleFrame.summaries.find((entry) => entry.key === key)!;
-        return `
-          <article class="module-card">
-            <div class="module-card-header">
-              <div>
-                <div class="eyebrow">${labelForModule(key)}</div>
-                <h3>${modulePurpose(key)}</h3>
-              </div>
-              <div class="module-energy">${summary.energy.toFixed(2)}</div>
-            </div>
-            <p class="module-description">${moduleDescription(key)}</p>
-            <div class="meter"><span style="width:${Math.min(100, summary.energy * 100)}%"></span></div>
-            <div class="control-grid module-control-grid">
-              ${moduleFieldMeta.map((field) => renderModuleField(key, settings, field)).join("")}
-            </div>
-            <div class="module-footer">
-              <span>${summary.connectionCount} route${summary.connectionCount === 1 ? "" : "s"}</span>
-              <span>Accent ${summary.accent.toFixed(2)}</span>
-            </div>
-          </article>
-        `;
+    body.appendChild(
+      sliderField({
+        label: "Intensity",
+        hint: "Overall multiplier on every binding's hit response.",
+        value: state.patch.master.intensity,
+        min: 0,
+        max: 2,
+        step: 0.05,
+        onInput: (value) => this.callbacks.updateMaster("intensity", value)
       })
-      .join("");
-  }
-
-  private renderRouting(model: HudRenderModel, laneNames: string[]) {
-    const diagnosticsByRouteId = new Map(model.routeDiagnostics.entries.map((entry) => [entry.routeId, entry] as const));
-    this.setSummary(
-      "routing",
-      model.patch.routes.length
-        ? `${model.patch.routes.length} active route${model.patch.routes.length === 1 ? "" : "s"} • ${model.routeDiagnostics.warningCount} warning${model.routeDiagnostics.warningCount === 1 ? "" : "s"}`
-        : "No routes configured"
     );
 
-    this.containers.get("routing")!.innerHTML = moduleOptions.map((key) => {
-      const routes = model.patch.routes.filter((route) => route.targetModule === key);
-      return `
-        <article class="route-group">
-          <div class="route-group-header">
-            <div>
-              <div class="eyebrow">${labelForModule(key)}</div>
-              <h3>${moduleRoutingHint(key)}</h3>
-            </div>
-            <button class="pill-button primary" data-action="add-route" data-target-module="${key}">Add route</button>
-          </div>
-          ${key === "palette" && !model.routeDiagnostics.hasActiveMasterLane
-            ? `<div class="status-line warn">Palette routes using beat, bar, or section progress stay idle until one lane is marked Master.</div>`
-            : ""}
-          ${routes.length === 0
-            ? `<div class="empty-state compact">No routes yet for ${labelForModule(key)}.</div>`
-            : routes.map((route) => renderRouteEditor(route, laneNames, diagnosticsByRouteId.get(route.id))).join("")}
-        </article>
-      `;
-    }).join("");
+    const readout = document.createElement("div");
+    readout.className = "hud-transport";
+    readout.dataset.role = "transport";
+    body.appendChild(readout);
+    this.refreshMasterReadout(state);
   }
 
-  private renderMaster(model: HudRenderModel) {
-    this.setSummary(
-      "master",
-      `Intensity ${model.patch.master.globalIntensity.toFixed(2)} • Blend ${model.patch.master.sceneBlend.toFixed(2)} • Density ${model.patch.master.densityCeiling.toFixed(2)}`
-    );
-    this.containers.get("master")!.innerHTML = `
-      <div class="control-grid">
-        ${masterFields.map((field) => renderMasterField(field, model.patch.master[field.key])).join("")}
-      </div>
-    `;
-  }
-
-  private renderSnapshots(model: HudRenderModel) {
-    const snapshots = model.snapshots;
-    if (!snapshots.some((snapshot) => snapshot.name === this.selectedSnapshotName)) {
-      this.selectedSnapshotName = snapshots[0]?.name ?? "";
-    }
-    this.setSummary(
-      "snapshots",
-      snapshots.length ? `${snapshots.length} saved snapshot${snapshots.length === 1 ? "" : "s"}` : "No saved snapshots"
-    );
-    this.containers.get("snapshots")!.innerHTML = `
-      <div class="snapshot-bar">
-        <label class="field">
-          <span>Saved worlds</span>
-          <select class="device-select" data-role="snapshot-select">
-            <option value="">${snapshots.length ? "Choose a snapshot" : "No saved snapshots"}</option>
-            ${snapshots.map((snapshot) => `
-              <option value="${escapeHtml(snapshot.name)}" ${snapshot.name === this.selectedSnapshotName ? "selected" : ""}>
-                ${escapeHtml(snapshot.name)}
-              </option>
-            `).join("")}
-          </select>
-        </label>
-        <div class="inline-actions">
-          <button class="pill-button primary" data-action="save-snapshot">Save current</button>
-          <button class="pill-button" data-action="load-snapshot" ${this.selectedSnapshotName ? "" : "disabled"}>Recall</button>
-        </div>
-      </div>
-    `;
-  }
-
-  private renderInspector(model: HudRenderModel) {
-    const lastDebug = model.snapshot.debug.events.at(-1);
-    this.setSummary(
-      "inspector",
-      model.routeDiagnostics.warningCount > 0
-        ? `${model.routeDiagnostics.warningCount} route warning${model.routeDiagnostics.warningCount === 1 ? "" : "s"}`
-        : lastDebug
-        ? `${lastDebug.level} from ${lastDebug.source}`
-        : `${model.snapshot.debug.packetCount} packets • ${model.snapshot.debug.connectedLaneCount} connected lanes`
-    );
-    this.containers.get("inspector")!.innerHTML = `
-      <div class="status-line ${debugStateClass(lastDebug?.level)}">
-        Last debug: ${lastDebug ? `${escapeHtml(lastDebug.level.toUpperCase())} - ${escapeHtml(lastDebug.message)}` : "waiting for the first event"}
-      </div>
-      ${renderRouteWarnings(model.routeDiagnostics)}
-      <pre class="debug-body">${escapeHtml(model.inspectorText)}</pre>
-    `;
-  }
-
-  private handleInput(event: Event) {
-    const target = event.target as HTMLInputElement | HTMLSelectElement | null;
-    if (!target) {
+  private refreshMasterReadout(state: HudRenderState) {
+    const body = sectionBody(this.masterSection);
+    const readout = body.querySelector<HTMLElement>('[data-role="transport"]');
+    if (!readout) {
       return;
     }
+    const perf = state.snapshot.perf;
+    readout.textContent = `${perf.packetsPerSec.toFixed(0)} pkt/s · ${perf.eventsPerSec.toFixed(1)} ev/s · ${perf.snapshotHz.toFixed(0)} Hz`;
+  }
 
-    if (target.dataset.masterKey) {
-      this.callbacks.updateMaster(target.dataset.masterKey as keyof MasterControls, Number(target.value));
-      return;
+  private renderLanes(state: HudRenderState) {
+    const body = sectionBody(this.lanesSection);
+    body.replaceChildren();
+
+    body.appendChild(this.renderDiscoveryToolbar());
+
+    if (state.snapshot.lanes.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "hud-empty";
+      empty.textContent = this.discovering
+        ? "Discovering lanes…"
+        : "No lanes registered yet. Drop an AbletonVisual sync device on a track and click Fetch Connections.";
+      body.appendChild(empty);
     }
 
-    if (target.dataset.moduleKey && target.dataset.moduleField) {
-      const moduleKey = target.dataset.moduleKey as ModuleKey;
-      const field = target.dataset.moduleField as keyof ModuleSettings;
-      const value = field === "enabled" && target instanceof HTMLInputElement ? target.checked : Number(target.value);
-      this.callbacks.updateModule(moduleKey, { [field]: value } as Partial<ModuleSettings>);
-      return;
+    const bindingsByLane = groupBindingsByLane(state.patch.bindings);
+    const knownLanes = new Set(state.snapshot.lanes.map((lane) => lane.info.laneName));
+
+    for (const lane of state.snapshot.lanes) {
+      body.appendChild(this.renderLaneCard(lane.info, bindingsByLane.get(lane.info.laneName) ?? []));
     }
 
-    if (target.dataset.routeId && target.dataset.routeField) {
-      const routeId = target.dataset.routeId;
-      const field = target.dataset.routeField as keyof RouteConnection;
-      const patch: Partial<RouteConnection> = {};
-      if (field === "amount" || field === "smoothing") {
-        patch[field] = Number(target.value) as never;
+    const orphanBindings = state.patch.bindings.filter((binding) => !knownLanes.has(binding.laneName));
+    if (orphanBindings.length > 0) {
+      const block = document.createElement("div");
+      block.className = "hud-orphan";
+      const heading = document.createElement("h4");
+      heading.textContent = "Bindings on missing lanes";
+      block.appendChild(heading);
+      for (const binding of orphanBindings) {
+        block.appendChild(this.renderOrphanRow(binding));
+      }
+      body.appendChild(block);
+    }
+  }
+
+  private renderDiscoveryToolbar(): HTMLElement {
+    const toolbar = document.createElement("div");
+    toolbar.className = "hud-toolbar";
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "hud-fetch-connections primary";
+    button.textContent = this.discovering ? "Resetting…" : "Reset lanes";
+    button.disabled = this.discovering;
+    button.addEventListener("click", () => this.triggerDiscovery());
+    toolbar.appendChild(button);
+
+    const hint = document.createElement("p");
+    hint.className = "hud-hint subtle";
+    hint.textContent = "Lanes auto-prune after 5s of silence or on peer disconnect. Press only if the list looks out of sync.";
+    toolbar.appendChild(hint);
+
+    return toolbar;
+  }
+
+  private triggerDiscovery() {
+    if (this.discovering) {
+      return;
+    }
+    this.discovering = true;
+    this.callbacks.discoverLanes();
+    this.lanesKey = "";
+    if (this.state) {
+      this.renderLanes(this.state);
+    }
+    if (this.discoveringTimeout !== null) {
+      window.clearTimeout(this.discoveringTimeout);
+    }
+    this.discoveringTimeout = window.setTimeout(() => {
+      this.discovering = false;
+      this.discoveringTimeout = null;
+      this.lanesKey = "";
+      if (this.state) {
+        this.renderLanes(this.state);
+      }
+    }, DISCOVERY_WAIT_MS);
+  }
+
+  private renderLaneCard(info: LaneInfo, bindings: Binding[]): HTMLElement {
+    const card = document.createElement("article");
+    card.className = `lane-card${info.connected ? " connected" : " stale"}`;
+
+    const header = document.createElement("header");
+    header.className = "lane-card-header";
+    const title = document.createElement("h3");
+    title.textContent = info.laneName;
+    const dot = document.createElement("span");
+    dot.className = `lane-dot${info.connected ? " live" : ""}`;
+    dot.title = info.connected ? "Live" : "Stale";
+    header.append(title, dot);
+    card.appendChild(header);
+
+    const meta = document.createElement("p");
+    meta.className = "lane-meta";
+    meta.textContent = `${info.role === "master" ? "Master lane" : "Track lane"} • ${info.trackName || "—"}`;
+    card.appendChild(meta);
+
+    if (bindings.length === 0) {
+      const hint = document.createElement("p");
+      hint.className = "hud-hint subtle";
+      hint.textContent = "No bindings yet. Add one to make this lane visible.";
+      card.appendChild(hint);
+    } else {
+      for (const binding of bindings) {
+        card.appendChild(this.renderBindingRow(binding));
+      }
+    }
+
+    card.appendChild(this.renderAddBinding(info.laneName));
+    return card;
+  }
+
+  private renderBindingRow(binding: Binding): HTMLElement {
+    const definition = behaviorRegistry[binding.behaviorKey];
+    const row = document.createElement("div");
+    row.className = "binding-row";
+
+    const head = document.createElement("div");
+    head.className = "binding-head";
+
+    const color = document.createElement("input");
+    color.type = "color";
+    color.className = "color-inline";
+    color.value = binding.color;
+    color.title = "Effect color";
+    color.addEventListener("input", () => {
+      this.callbacks.updateBinding(binding.id, { color: color.value });
+    });
+    head.appendChild(color);
+
+    const label = document.createElement("div");
+    label.className = "binding-label";
+    const labelTitle = document.createElement("strong");
+    labelTitle.textContent = definition.displayName;
+    const labelTagline = document.createElement("span");
+    labelTagline.textContent = definition.tagline;
+    label.append(labelTitle, labelTagline);
+    head.appendChild(label);
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "icon-button danger";
+    remove.title = "Remove binding";
+    remove.textContent = "×";
+    remove.addEventListener("click", () => this.callbacks.removeBinding(binding.id));
+    head.appendChild(remove);
+
+    row.appendChild(head);
+
+    const controls = document.createElement("div");
+    controls.className = "binding-controls";
+
+    // Sensitivity slider (0–2)
+    controls.appendChild(
+      inlineSlider({
+        label: "Sensitivity",
+        min: 0,
+        max: 2,
+        step: 0.05,
+        value: binding.sensitivity,
+        format: (v) => v.toFixed(2),
+        onInput: (value) => this.callbacks.updateBinding(binding.id, { sensitivity: value })
+      })
+    );
+
+    // Decay slider (50–3000 ms)
+    controls.appendChild(
+      inlineSlider({
+        label: "Decay",
+        min: 50,
+        max: 3000,
+        step: 10,
+        value: binding.decayMs,
+        format: (v) => `${Math.round(v)} ms`,
+        onInput: (value) =>
+          this.callbacks.updateBinding(binding.id, { decayMs: Math.round(value) })
+      })
+    );
+
+    // Beat division selector
+    const divSelect = document.createElement("select");
+    divSelect.className = "division-select";
+    for (const division of BEAT_DIVISIONS) {
+      const option = document.createElement("option");
+      option.value = String(division);
+      option.textContent = `1/${division}`;
+      if (division === binding.beatDivision) {
+        option.selected = true;
+      }
+      divSelect.appendChild(option);
+    }
+    divSelect.addEventListener("change", () => {
+      const value = Number(divSelect.value) as BeatDivision;
+      this.callbacks.updateBinding(binding.id, { beatDivision: value });
+    });
+    controls.appendChild(labeledControl("Every hit", divSelect));
+
+    row.appendChild(controls);
+    return row;
+  }
+
+  private renderAddBinding(laneName: string): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "add-binding";
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "add-binding-toggle";
+    button.textContent = "+ Add effect";
+    wrap.appendChild(button);
+
+    const picker = document.createElement("div");
+    picker.className = "behavior-picker";
+    picker.hidden = true;
+
+    button.addEventListener("click", () => {
+      const open = wrap.hasAttribute(PICKER_OPEN_ATTR);
+      if (open) {
+        wrap.removeAttribute(PICKER_OPEN_ATTR);
+        picker.hidden = true;
       } else {
-        patch[field] = target.value as never;
+        wrap.setAttribute(PICKER_OPEN_ATTR, "true");
+        picker.hidden = false;
       }
+    });
 
-      if (field === "mode") {
-        const nextMode = target.value as RouteConnection["mode"];
-        const nextSignal = sourceSignalOptions[nextMode][0];
-        patch.sourceSignal = nextSignal;
+    for (const definition of behaviorList) {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = "behavior-option";
+      const title = document.createElement("strong");
+      title.textContent = definition.displayName;
+      const tagline = document.createElement("span");
+      tagline.textContent = definition.tagline;
+      option.append(title, tagline);
+      option.addEventListener("click", () => {
+        this.callbacks.addBinding(laneName, definition.key);
+        wrap.removeAttribute(PICKER_OPEN_ATTR);
+        picker.hidden = true;
+      });
+      picker.appendChild(option);
+    }
+    wrap.appendChild(picker);
+    return wrap;
+  }
+
+  private renderOrphanRow(binding: Binding): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "binding-row orphan";
+
+    const label = document.createElement("div");
+    label.className = "binding-label";
+    const title = document.createElement("strong");
+    title.textContent = `${behaviorRegistry[binding.behaviorKey].displayName} → ${binding.laneName}`;
+    const sub = document.createElement("span");
+    sub.textContent = "Lane not registered";
+    label.append(title, sub);
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "icon-button danger";
+    remove.title = "Remove orphaned binding";
+    remove.textContent = "×";
+    remove.addEventListener("click", () => this.callbacks.removeBinding(binding.id));
+
+    row.append(label, remove);
+    return row;
+  }
+
+  private renderSnapshots(state: HudRenderState) {
+    const body = sectionBody(this.snapshotsSection);
+    body.replaceChildren();
+
+    const form = document.createElement("form");
+    form.className = "snapshot-save";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = "Snapshot name";
+    input.maxLength = 60;
+    const save = document.createElement("button");
+    save.type = "submit";
+    save.className = "primary";
+    save.textContent = "Save";
+    form.append(input, save);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const name = input.value.trim();
+      if (!name) {
+        return;
       }
+      this.callbacks.saveSnapshot(name);
+      input.value = "";
+    });
+    body.appendChild(form);
 
-      this.callbacks.updateRoute(routeId, patch);
+    if (state.snapshots.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "hud-empty subtle";
+      empty.textContent = "No saved snapshots yet.";
+      body.appendChild(empty);
       return;
     }
 
-    if (target.dataset.role === "snapshot-select") {
-      this.selectedSnapshotName = target.value;
+    const list = document.createElement("ul");
+    list.className = "snapshot-list";
+    for (const patch of state.snapshots) {
+      const item = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = patch.name;
+      const load = document.createElement("button");
+      load.type = "button";
+      load.textContent = "Load";
+      load.addEventListener("click", () => this.callbacks.loadSnapshot(patch.name));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "ghost";
+      remove.textContent = "Delete";
+      remove.addEventListener("click", () => this.callbacks.deleteSnapshot(patch.name));
+      item.append(name, load, remove);
+      list.appendChild(item);
+    }
+    body.appendChild(list);
+  }
+
+  private renderInspector(state: HudRenderState) {
+    const body = sectionBody(this.inspectorSection);
+    body.replaceChildren();
+    const pre = document.createElement("pre");
+    pre.className = "inspector-body";
+    pre.textContent = state.inspectorText;
+    body.appendChild(pre);
+  }
+}
+
+function createSection(label: string): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "hud-section";
+  const header = document.createElement("header");
+  header.className = "hud-section-header";
+  header.textContent = label;
+  section.appendChild(header);
+  const body = document.createElement("div");
+  body.className = "hud-section-body";
+  section.appendChild(body);
+  return section;
+}
+
+function sectionBody(section: HTMLElement): HTMLElement {
+  const body = section.querySelector<HTMLElement>(".hud-section-body");
+  if (!body) {
+    throw new Error("hud section missing body");
+  }
+  return body;
+}
+
+interface SliderConfig {
+  label: string;
+  hint?: string;
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  onInput: (value: number) => void;
+}
+
+function sliderField(config: SliderConfig): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "slider-field";
+
+  const head = document.createElement("div");
+  head.className = "slider-head";
+  const label = document.createElement("span");
+  label.textContent = config.label;
+  const value = document.createElement("strong");
+  value.textContent = formatSliderValue(config.value);
+  head.append(label, value);
+  wrap.appendChild(head);
+
+  const input = document.createElement("input");
+  input.type = "range";
+  input.min = String(config.min ?? 0);
+  input.max = String(config.max ?? 1);
+  input.step = String(config.step ?? 0.01);
+  input.value = String(config.value);
+  input.addEventListener("input", () => {
+    const v = Number(input.value);
+    value.textContent = formatSliderValue(v);
+    config.onInput(v);
+  });
+  wrap.appendChild(input);
+
+  if (config.hint) {
+    const hint = document.createElement("p");
+    hint.className = "slider-hint";
+    hint.textContent = config.hint;
+    wrap.appendChild(hint);
+  }
+  return wrap;
+}
+
+interface InlineSliderConfig {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  format: (value: number) => string;
+  onInput: (value: number) => void;
+}
+
+function inlineSlider(config: InlineSliderConfig): HTMLElement {
+  const wrap = document.createElement("label");
+  wrap.className = "control-field";
+  const span = document.createElement("span");
+  span.textContent = config.label;
+  wrap.appendChild(span);
+
+  const row = document.createElement("div");
+  row.className = "slider-row";
+  const input = document.createElement("input");
+  input.type = "range";
+  input.min = String(config.min);
+  input.max = String(config.max);
+  input.step = String(config.step);
+  input.value = String(config.value);
+  const readout = document.createElement("span");
+  readout.className = "slider-readout";
+  readout.textContent = config.format(config.value);
+  input.addEventListener("input", () => {
+    const v = Number(input.value);
+    readout.textContent = config.format(v);
+    config.onInput(v);
+  });
+  row.append(input, readout);
+  wrap.appendChild(row);
+  return wrap;
+}
+
+function labeledControl(label: string, control: HTMLElement): HTMLElement {
+  const wrap = document.createElement("label");
+  wrap.className = "control-field";
+  const span = document.createElement("span");
+  span.textContent = label;
+  wrap.append(span, control);
+  return wrap;
+}
+
+function groupBindingsByLane(bindings: Binding[]): Map<string, Binding[]> {
+  const map = new Map<string, Binding[]>();
+  for (const binding of bindings) {
+    const list = map.get(binding.laneName);
+    if (list) {
+      list.push(binding);
+    } else {
+      map.set(binding.laneName, [binding]);
     }
   }
-
-  private handleClick(event: Event) {
-    const target = event.target as HTMLElement | null;
-    if (!target) {
-      return;
-    }
-
-    const actionable = target.closest<HTMLElement>("[data-action]");
-    if (!actionable) {
-      return;
-    }
-
-    switch (actionable.dataset.action) {
-      case "save-snapshot": {
-        const name = window.prompt("Snapshot name", "New lane scene");
-        if (name) {
-          this.callbacks.saveSnapshot(name);
-        }
-        break;
-      }
-      case "load-snapshot":
-        if (this.selectedSnapshotName) {
-          this.callbacks.loadSnapshot(this.selectedSnapshotName);
-        }
-        break;
-      case "add-route":
-        this.callbacks.addRoute(actionable.dataset.targetModule as ModuleKey);
-        break;
-      case "remove-route":
-        this.callbacks.removeRoute(actionable.dataset.routeId!);
-        break;
-      default:
-        break;
-    }
-  }
-
-  private setSummary(section: HudSectionKey, text: string) {
-    this.summaries.get(section)!.textContent = text;
-  }
+  return map;
 }
 
-function sectionTemplate(key: HudSectionKey, label: string, summary: string) {
-  return `
-    <details class="hud-card hud-section" data-section="${key}">
-      <summary class="hud-summary">
-        <div class="hud-summary-copy">
-          <span class="hud-summary-label">${label}</span>
-          <span class="hud-summary-meta" data-section-summary="${key}">${summary}</span>
-        </div>
-        <span class="hud-summary-toggle" aria-hidden="true"></span>
-      </summary>
-      <div class="hud-section-body" data-section-body="${key}"></div>
-    </details>
-  `;
+function computeLanesKey(state: HudRenderState): string {
+  const lanes = state.snapshot.lanes
+    .map((lane) =>
+      [lane.info.laneName, lane.info.role, lane.info.connected ? "1" : "0", lane.info.trackName ?? ""].join("|")
+    )
+    .sort()
+    .join(";");
+  const bindings = state.patch.bindings
+    .map((binding) =>
+      [
+        binding.id,
+        binding.laneName,
+        binding.behaviorKey,
+        binding.color,
+        binding.sensitivity,
+        binding.decayMs,
+        binding.beatDivision
+      ].join("|")
+    )
+    .join(";");
+  return `${lanes}@${bindings}`;
 }
 
-function overviewStat(label: string, value: string) {
-  return `
-    <article class="overview-stat">
-      <span>${escapeHtml(label)}</span>
-      <strong>${escapeHtml(value)}</strong>
-    </article>
-  `;
+function computeSnapshotsKey(state: HudRenderState): string {
+  return state.snapshots.map((patch) => patch.name).join("|");
 }
 
-function renderLaneCard(lane: EngineSnapshot["lanes"][number]) {
-  const meter = lane.frame ? lane.frame.level : 0;
-  const latestEvent = lane.recentEvents.at(-1);
-  const age = lane.info.lastSeenMs ? formatAge(lane.info.lastSeenMs) : "never";
-  return `
-    <article class="lane-card ${lane.info.connected ? "connected" : "stale"}">
-      <div class="lane-card-header">
-        <div>
-          <div class="eyebrow">${escapeHtml(lane.info.role)}</div>
-          <h3>${escapeHtml(lane.info.laneName)}</h3>
-          <p>${escapeHtml(lane.info.trackName)}</p>
-        </div>
-        <span class="lane-pill ${lane.info.connected ? "live" : "idle"}">${lane.info.connected ? "Live" : "Stale"}</span>
-      </div>
-      <div class="meter compact"><span style="width:${Math.min(100, meter * 100)}%"></span></div>
-      <div class="lane-metrics">
-        ${metric("Level", meter)}
-        ${metric("Bass", lane.frame?.bass ?? 0)}
-        ${metric("High", lane.frame?.highMid ?? 0)}
-        ${metric("Flux", lane.frame?.flux ?? 0)}
-      </div>
-      <div class="lane-meta">
-        <span>Seen ${age}</span>
-        <span>${latestEvent ? `${latestEvent.type} ${latestEvent.strength.toFixed(2)}` : "no recent events"}</span>
-      </div>
-    </article>
-  `;
-}
-
-function renderModuleField(
-  moduleKey: ModuleKey,
-  settings: ModuleSettings,
-  field: { key: keyof ModuleSettings; label: string; min?: number; max?: number; step?: number }
-) {
-  if (field.key === "enabled") {
-    return `
-      <label class="switch-row">
-        <span>${field.label}</span>
-        <input
-          type="checkbox"
-          data-module-key="${moduleKey}"
-          data-module-field="${field.key}"
-          ${settings.enabled ? "checked" : ""}
-        />
-      </label>
-    `;
-  }
-
-  const value = settings[field.key] as number;
-  return `
-    <label class="slider-field">
-      <span>${field.label}</span>
-      <strong>${value.toFixed(2)}</strong>
-      <input
-        type="range"
-        min="${field.min}"
-        max="${field.max}"
-        step="${field.step}"
-        value="${value}"
-        data-module-key="${moduleKey}"
-        data-module-field="${field.key}"
-      />
-    </label>
-  `;
-}
-
-function renderRouteEditor(route: RouteConnection, laneNames: string[], diagnostics?: RouteStatusEntry) {
-  const signals = sourceSignalOptions[route.mode];
-  return `
-    <article class="route-card">
-      <div class="route-grid">
-        <label class="field">
-          <span>Lane</span>
-          <select class="device-select" data-route-id="${route.id}" data-route-field="sourceLane">
-            ${laneNames.map((name) => `<option value="${escapeHtml(name)}" ${name === route.sourceLane ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
-          </select>
-        </label>
-        <label class="field">
-          <span>Mode</span>
-          <select class="device-select" data-route-id="${route.id}" data-route-field="mode">
-            ${(["continuous", "event", "gate"] as const).map((mode) => `<option value="${mode}" ${mode === route.mode ? "selected" : ""}>${mode}</option>`).join("")}
-          </select>
-        </label>
-        <label class="field">
-          <span>Signal</span>
-          <select class="device-select" data-route-id="${route.id}" data-route-field="sourceSignal">
-            ${signals.map((signal) => `<option value="${signal}" ${signal === route.sourceSignal ? "selected" : ""}>${signal}</option>`).join("")}
-          </select>
-        </label>
-        <label class="slider-field">
-          <span>Amount</span>
-          <strong>${route.amount.toFixed(2)}</strong>
-          <input type="range" min="0" max="1.5" step="0.01" value="${route.amount}" data-route-id="${route.id}" data-route-field="amount" />
-        </label>
-        <label class="slider-field">
-          <span>Smoothing</span>
-          <strong>${route.smoothing.toFixed(2)}</strong>
-          <input type="range" min="0" max="1" step="0.01" value="${route.smoothing}" data-route-id="${route.id}" data-route-field="smoothing" />
-        </label>
-      </div>
-      ${diagnostics
-        ? `<div class="status-line ${diagnostics.warning ? "warn" : "good"} route-note">${escapeHtml(diagnostics.warning ?? diagnostics.summary)}</div>`
-        : ""}
-      <div class="route-actions">
-        <span>${escapeHtml(routeResolutionLabel(route, diagnostics))}</span>
-        <button class="pill-button" data-action="remove-route" data-route-id="${route.id}">Remove</button>
-      </div>
-    </article>
-  `;
-}
-
-function renderMasterField(
-  field: { key: keyof MasterControls; label: string; min: number; max: number; step: number },
-  value: number
-) {
-  return `
-    <label class="slider-field">
-      <span>${field.label}</span>
-      <strong>${value.toFixed(2)}</strong>
-      <input
-        type="range"
-        min="${field.min}"
-        max="${field.max}"
-        step="${field.step}"
-        value="${value}"
-        data-master-key="${field.key}"
-      />
-    </label>
-  `;
-}
-
-function laneOptions(model: HudRenderModel) {
-  const options = new Set<string>();
-  options.add("Master");
-  for (const lane of model.snapshot.lanes) {
-    options.add(lane.info.laneName);
-  }
-  for (const route of model.patch.routes) {
-    options.add(route.sourceLane);
-  }
-  return Array.from(options);
-}
-
-function routeWarningSummary(routeDiagnostics: RouteResolutionSummary) {
-  if (!routeDiagnostics.hasActiveMasterLane) {
-    return "No live master lane detected. Master routes fall back to the first live lane, while beat/bar/section signals stay idle until a master lane is marked live.";
-  }
-  if (routeDiagnostics.unresolvedCount > 0) {
-    return `${routeDiagnostics.unresolvedCount} route${routeDiagnostics.unresolvedCount === 1 ? "" : "s"} cannot resolve a lane yet.`;
-  }
-  return `${routeDiagnostics.warningCount} route warning${routeDiagnostics.warningCount === 1 ? "" : "s"} active.`;
-}
-
-function routeResolutionLabel(route: RouteConnection, diagnostics?: RouteStatusEntry) {
-  if (!diagnostics) {
-    return `${labelForModule(route.targetModule)} listens to ${route.sourceSignal}`;
-  }
-  const laneLabel = diagnostics.resolvedLaneName ?? "waiting for lanes";
-  return `${labelForModule(route.targetModule)} listens to ${route.sourceSignal} via ${laneLabel}`;
-}
-
-function renderRouteWarnings(routeDiagnostics: RouteResolutionSummary) {
-  const warnings = routeDiagnostics.entries.filter((entry) => entry.warning);
-  if (warnings.length === 0) {
-    return "";
-  }
-  return `
-    <div class="status-line warn route-warning-stack">
-      ${warnings.map((entry) => escapeHtml(`${labelForModule(entry.targetModule)}: ${entry.warning!}`)).join("<br />")}
-    </div>
-  `;
-}
-
-function labelForModule(moduleKey: ModuleKey) {
-  return moduleKey.charAt(0).toUpperCase() + moduleKey.slice(1);
-}
-
-function modulePurpose(moduleKey: ModuleKey) {
-  switch (moduleKey) {
-    case "pulse":
-      return "Repeatable scene-wide accents";
-    case "aura":
-      return "Held haze and body";
-    case "bloom":
-      return "Soft highlight diffusion";
-    case "particles":
-      return "Spark texture and bursts";
-    case "camera":
-      return "Drift, punch, and framing";
-    case "palette":
-      return "Color family and contrast";
-  }
-}
-
-function moduleDescription(moduleKey: ModuleKey) {
-  switch (moduleKey) {
-    case "pulse":
-      return "Best for hit or attack events. Drives bloom spikes, rings, and the core flash.";
-    case "aura":
-      return "Best for sustained low material. Keeps the world breathing between impacts.";
-    case "bloom":
-      return "Best for high-mid and air lanes. Lifts highlights and softens the edges.";
-    case "particles":
-      return "Best for hats, arps, and flux. Adds sparkle, trails, and fine motion.";
-    case "camera":
-      return "Best for bass or level lanes. Adds orbit pressure, depth, and push-in.";
-    case "palette":
-      return "Best for centroid, air, and section progress. Guides warmth, contrast, and hue drift.";
-  }
-}
-
-function moduleRoutingHint(moduleKey: ModuleKey) {
-  switch (moduleKey) {
-    case "pulse":
-      return "Use events or bass-heavy lanes";
-    case "aura":
-      return "Use gate or sustain-heavy lanes";
-    case "bloom":
-      return "Use bright continuous lanes";
-    case "particles":
-      return "Use rapid bright lanes or hits";
-    case "camera":
-      return "Use low-end or attack energy";
-    case "palette":
-      return "Use centroid, air, or section progress";
-  }
-}
-
-function metric(label: string, value: number) {
-  return `<span>${escapeHtml(label)} <strong>${value.toFixed(2)}</strong></span>`;
-}
-
-function formatAge(timestampMs: number) {
-  const elapsed = Math.max(0, Date.now() - timestampMs);
-  if (elapsed < 1000) {
-    return `${elapsed} ms ago`;
-  }
-  return `${(elapsed / 1000).toFixed(1)} s ago`;
-}
-
-function debugStateClass(level?: string) {
-  switch (level) {
-    case "error":
-      return "error";
-    case "warn":
-      return "warn";
-    case "info":
-      return "good";
-    default:
-      return "idle";
-  }
-}
-
-function escapeHtml(text: string) {
-  return text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+function formatSliderValue(value: number): string {
+  return value.toFixed(2);
 }

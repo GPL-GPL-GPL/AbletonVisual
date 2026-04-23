@@ -1,6 +1,17 @@
+import { CURRENT_SCHEMA } from "./defaults";
 import type { WorldPatch } from "./types";
 
-const STORAGE_KEY = "v2.world-patches";
+const STORAGE_KEY = "av.world-patches";
+const LEGACY_STORAGE_KEY = "v2.world-patches";
+
+// One-time migration from the old "v2" key.
+const legacyData = localStorage.getItem(LEGACY_STORAGE_KEY);
+if (legacyData !== null && localStorage.getItem(STORAGE_KEY) === null) {
+  localStorage.setItem(STORAGE_KEY, legacyData);
+}
+if (legacyData !== null) {
+  localStorage.removeItem(LEGACY_STORAGE_KEY);
+}
 
 function readAll(): WorldPatch[] {
   const raw = localStorage.getItem(STORAGE_KEY);
@@ -10,7 +21,10 @@ function readAll(): WorldPatch[] {
 
   try {
     const parsed = JSON.parse(raw) as WorldPatch[];
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((patch) => patch && patch.schema === CURRENT_SCHEMA);
   } catch {
     return [];
   }
@@ -34,5 +48,9 @@ export class SnapshotStore {
   load(name: string): WorldPatch | null {
     return readAll().find((entry) => entry.name === name) ?? null;
   }
-}
 
+  delete(name: string) {
+    const patches = readAll().filter((entry) => entry.name !== name);
+    writeAll(patches);
+  }
+}

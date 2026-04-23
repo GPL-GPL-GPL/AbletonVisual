@@ -1,11 +1,19 @@
 import * as THREE from "three";
-import type { EngineSnapshot, ModuleFrame, WorldFrame } from "../app/types";
+import type {
+  BindingActivation,
+  EngineSnapshot,
+  WorldFrame
+} from "../app/types";
 
 interface PulseRing {
   mesh: THREE.Mesh;
   age: number;
   strength: number;
+  decayRate: number;
+  bindingId: string | null;
 }
+
+const RING_POOL_SIZE = 64;
 
 export class WorldScene {
   readonly element: HTMLDivElement;
@@ -41,9 +49,9 @@ export class WorldScene {
   private readonly particleColors: Float32Array;
   private readonly particleMeta: Float32Array;
   private readonly particleCount = 4200;
-  private renderStatus = "Shader world live";
+  private readonly bindingFireTimes = new Map<string, number>();
+  private renderStatus = "Idle";
   private time = 0;
-  private lastPulse = 0;
 
   constructor() {
     this.element = document.createElement("div");
@@ -78,10 +86,10 @@ export class WorldScene {
     this.scene.fog = new THREE.FogExp2(0x07111d, 0.04);
     this.camera.position.set(0, 2.4, 11.5);
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.48);
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
+    const ambient = new THREE.AmbientLight(0xffffff, 0.42);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
     keyLight.position.set(5, 8, 7);
-    const rim = new THREE.PointLight(0x61d9ff, 18, 50, 2);
+    const rim = new THREE.PointLight(0x61d9ff, 14, 50, 2);
     rim.position.set(-7, 2, -4);
     this.scene.add(ambient, keyLight, rim);
 
@@ -115,7 +123,7 @@ export class WorldScene {
         new THREE.MeshBasicMaterial({
           color: 0xffffff,
           transparent: true,
-          opacity: 0.12 - index * 0.02,
+          opacity: 0.05,
           blending: THREE.AdditiveBlending,
           depthWrite: false
         })
@@ -148,17 +156,17 @@ export class WorldScene {
     this.particles = new THREE.Points(
       particleGeometry,
       new THREE.PointsMaterial({
-        size: 0.06,
+        size: 0.05,
         vertexColors: true,
         transparent: true,
-        opacity: 0.95,
+        opacity: 0.85,
         blending: THREE.AdditiveBlending,
         depthWrite: false
       })
     );
     this.scene.add(this.particles);
 
-    for (let index = 0; index < 10; index += 1) {
+    for (let index = 0; index < RING_POOL_SIZE; index += 1) {
       const mesh = new THREE.Mesh(
         new THREE.TorusGeometry(1.8, 0.04, 8, 100),
         new THREE.MeshBasicMaterial({
@@ -172,7 +180,7 @@ export class WorldScene {
       mesh.rotation.x = Math.PI * 0.5;
       mesh.visible = false;
       this.scene.add(mesh);
-      this.pulseRings.push({ mesh, age: 1, strength: 0 });
+      this.pulseRings.push({ mesh, age: 1, strength: 0, decayRate: 0.55, bindingId: null });
     }
 
     window.addEventListener("resize", this.handleResize);
@@ -184,15 +192,21 @@ export class WorldScene {
     this.renderer.dispose();
   }
 
-  tick(world: WorldFrame, modules: ModuleFrame, snapshot: EngineSnapshot) {
+  tick(
+    world: WorldFrame,
+    activations: BindingActivation[],
+    snapshot: EngineSnapshot,
+    decayByBinding: Map<string, number>
+  ) {
     const dt = Math.min(0.05, this.clock.getDelta());
-    this.time += dt * (0.7 + world.idle * 0.45 + world.cameraOrbit * 0.18);
-    this.updateVisuals(world, modules, snapshot, dt);
-    this.renderOverlay(world, modules, snapshot);
+    this.time += dt * (0.5 + world.idle * 0.35 + world.cameraOrbit * 0.18);
+    this.processRingTriggers(activations, world, decayByBinding);
+    this.updateVisuals(world, activations, dt);
+    this.renderOverlay(world, activations, snapshot);
 
     try {
       this.renderer.render(this.scene, this.camera);
-      this.setStatus(statusLabel(snapshot, this.renderStatus));
+      this.setStatus(statusLabel(snapshot, activations));
     } catch (error) {
       this.setStatus(`Render error: ${toErrorMessage(error)}`);
     }
@@ -212,82 +226,104 @@ export class WorldScene {
     this.overlayContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
   };
 
-  private updateVisuals(world: WorldFrame, modules: ModuleFrame, snapshot: EngineSnapshot, dt: number) {
-    const baseColor = colorFromHsv(world.hueBase, 0.58, 0.96);
-    const accentColor = colorFromHsv(world.hueAccent, 0.72, 1);
-    const auraColor = colorFromHsv(fract(world.hueBase + 0.11), 0.44, 1);
-    const backgroundColor = colorFromHsv(fract(world.hueBase + 0.62), 0.6, 0.18);
+  private processRingTriggers(
+    activations: BindingActivation[],
+    world: WorldFrame,
+    decayByBinding: Map<string, number>
+  ) {
+    for (const activation of activations) {
+      if (activation.behaviorKey !== "ringEmanator" || !activation.trigger) {
+        continue;
+      }
+      const lastFire = this.bindingFireTimes.get(activation.bindingId) ?? 0;
+      if (activation.trigger.timestampMs <= lastFire) {
+        continue;
+      }
+      this.bindingFireTimes.set(activation.bindingId, activation.trigger.timestampMs);
+      const decayMs = decayByBinding.get(activation.bindingId) ?? 900;
+      this.spawnPulseRing(
+        activation.bindingId,
+        activation.trigger.strength,
+        activation.color || hexFromHsv(world.hueAccent, 0.72, 1),
+        decayMs
+      );
+    }
+  }
+
+  private updateVisuals(world: WorldFrame, activations: BindingActivation[], dt: number) {
+    const baseColor = colorFromHsv(world.hueBase, 0.5, 0.92);
+    const accentColor = colorFromHsv(world.hueAccent, 0.7, 1);
+    const auraColor = colorFromHsv(fract(world.hueBase + 0.11), 0.4, 1);
+    const backgroundColor = colorFromHsv(fract(world.hueBase + 0.62), 0.55, 0.16);
 
     this.scene.background = backgroundColor;
     this.renderer.setClearColor(backgroundColor, 1);
-    this.scene.fog = new THREE.FogExp2(backgroundColor.getHex(), 0.032 + world.idle * 0.018);
+    this.scene.fog = new THREE.FogExp2(backgroundColor.getHex(), 0.034 + world.idle * 0.02);
+
+    const corePulse = activations
+      .filter((a) => a.behaviorKey === "ringEmanator")
+      .reduce((sum, a) => sum + Math.max(a.value, a.trigger ? a.trigger.strength : 0) * 0.6, 0);
 
     this.coreUniforms.uTime.value = this.time;
-    this.coreUniforms.uPulse.value = world.pulse;
+    this.coreUniforms.uPulse.value = clamp(corePulse, 0, 1.2);
     this.coreUniforms.uAura.value = world.aura;
     this.coreUniforms.uBloom.value = world.bloom;
-    this.coreUniforms.uContrast.value = world.contrast;
+    this.coreUniforms.uContrast.value = 0.22 + world.bloom * 0.18;
     this.coreUniforms.uBaseColor.value.copy(baseColor);
     this.coreUniforms.uAccentColor.value.copy(accentColor);
 
     this.auraUniforms.uTime.value = this.time;
     this.auraUniforms.uAura.value = world.aura;
-    this.auraUniforms.uPulse.value = world.pulse;
+    this.auraUniforms.uPulse.value = clamp(corePulse, 0, 1.2);
     this.auraUniforms.uColor.value.copy(auraColor);
 
-    this.core.scale.setScalar(1 + world.pulse * 0.18 + world.aura * 0.12);
-    this.core.rotation.x += dt * (0.16 + world.cameraOrbit * 0.24);
-    this.core.rotation.y += dt * (0.24 + world.particleSparkle * 0.28);
+    this.core.scale.setScalar(1 + corePulse * 0.16 + world.aura * 0.1);
+    this.core.rotation.x += dt * (0.12 + world.cameraOrbit * 0.18);
+    this.core.rotation.y += dt * (0.18 + world.particleFlutter * 0.22);
 
-    this.auraShell.scale.setScalar(1 + world.aura * 0.16 + world.bloom * 0.1);
-    this.auraShell.rotation.y -= dt * (0.08 + world.cameraOrbit * 0.14);
+    this.auraShell.scale.setScalar(1 + world.aura * 0.14 + world.bloom * 0.08);
+    this.auraShell.rotation.y -= dt * (0.06 + world.cameraOrbit * 0.12);
 
+    const contourVisibility = clamp(0.18 + (1 - world.idle) * 0.6 + world.bloom * 0.12, 0, 1);
     this.contourGroup.children.forEach((child, index) => {
       const ring = child as THREE.Mesh;
-      ring.scale.setScalar(1 + index * 0.08 + world.contour * 0.18);
-      ring.rotation.z += dt * (0.08 + index * 0.05 + world.cameraOrbit * 0.1);
+      ring.scale.setScalar(1 + index * 0.08 + world.aura * 0.12);
+      ring.rotation.z += dt * (0.05 + index * 0.03 + world.cameraOrbit * 0.08);
       const material = ring.material as THREE.MeshBasicMaterial;
       material.color.copy(index % 2 === 0 ? accentColor : baseColor);
-      material.opacity = 0.05 + world.bloom * 0.05 + (3 - index) * 0.012;
+      material.opacity = (0.04 + (3 - index) * 0.012) * contourVisibility;
     });
-
-    const pulsePeak = modules.pulse.hit;
-    if (pulsePeak > 0.12 && pulsePeak > this.lastPulse + 0.04) {
-      this.spawnPulseRing(pulsePeak);
-    }
-    this.lastPulse = pulsePeak;
 
     for (const ring of this.pulseRings) {
       if (ring.age >= 1) {
         ring.mesh.visible = false;
         continue;
       }
-      ring.age += dt * (0.52 + world.blend * 0.24);
+      ring.age += dt * ring.decayRate;
       const progress = ring.age;
       ring.mesh.visible = true;
       ring.mesh.scale.setScalar(1 + progress * (4.6 + ring.strength * 2.2));
       ring.mesh.rotation.z += dt * 0.36;
       const material = ring.mesh.material as THREE.MeshBasicMaterial;
-      material.color.copy(accentColor);
-      material.opacity = Math.max(0, (1 - progress) * (0.3 + ring.strength * 0.18));
+      material.opacity = Math.max(0, (1 - progress) * (0.32 + ring.strength * 0.2));
     }
 
-    const drawCount = Math.max(600, Math.floor(this.particleCount * clamp(world.particleDensity, 0.12, 1)));
+    const drawCount = Math.max(400, Math.floor(this.particleCount * clamp(world.particleDensity, 0.1, 1)));
     this.particles.geometry.setDrawRange(0, drawCount);
     const positionAttr = this.particles.geometry.getAttribute("position") as THREE.BufferAttribute;
     const colorAttr = this.particles.geometry.getAttribute("color") as THREE.BufferAttribute;
     for (let index = 0; index < drawCount; index += 1) {
       const base = index * 3;
       const meta = index * 4;
-      const angle = this.particleMeta[meta] + this.time * (0.09 + this.particleMeta[meta + 3] * 0.28 + world.cameraOrbit * 0.28);
-      const radius = this.particleMeta[meta + 1] * (0.7 + world.particleDensity * 0.42 + world.pulse * 0.08);
-      const incline = this.particleMeta[meta + 2] + Math.sin(this.time * 0.6 + index * 0.002) * world.aura * 0.18;
-      const vertical = Math.sin(angle * 2.6 + this.time * 0.7) * world.bloom * 0.65;
+      const angle = this.particleMeta[meta] + this.time * (0.07 + this.particleMeta[meta + 3] * 0.22 + world.cameraOrbit * 0.22);
+      const radius = this.particleMeta[meta + 1] * (0.7 + world.particleDensity * 0.3 + world.aura * 0.06);
+      const incline = this.particleMeta[meta + 2] + Math.sin(this.time * 0.5 + index * 0.002) * world.aura * 0.16;
+      const flutter = Math.sin(angle * 2.6 + this.time * 0.7) * world.particleFlutter * 0.45;
       positionAttr.array[base] = Math.cos(angle) * Math.cos(incline) * radius;
-      positionAttr.array[base + 1] = Math.sin(incline) * radius * 0.75 + vertical;
+      positionAttr.array[base + 1] = Math.sin(incline) * radius * 0.75 + flutter;
       positionAttr.array[base + 2] = Math.sin(angle) * Math.cos(incline) * radius;
 
-      const mixAmount = clamp(0.25 + (index % 13) / 13 * world.particleSparkle, 0, 1);
+      const mixAmount = clamp(0.25 + (index % 13) / 13 * world.particleFlutter, 0, 1);
       const mixed = baseColor.clone().lerp(accentColor, mixAmount);
       colorAttr.array[base] = mixed.r;
       colorAttr.array[base + 1] = mixed.g;
@@ -297,40 +333,47 @@ export class WorldScene {
     colorAttr.needsUpdate = true;
 
     const orbitAngle = this.time * 0.16 + world.sectionBlend * Math.PI * 2;
-    const radius = 8.8 - world.cameraPunch * 0.7 + world.cameraOrbit * 1.8;
+    const radius = 8.8 - world.cameraPush * 0.7 + world.cameraOrbit * 1.4;
     this.camera.position.set(
       Math.cos(orbitAngle) * radius,
-      1.6 + world.aura * 1.7 + world.cameraPunch * 0.9,
+      1.6 + world.aura * 1.2 + world.cameraPush * 0.6,
       Math.sin(orbitAngle) * radius
     );
     this.camera.lookAt(0, 0, 0);
-
-    this.renderStatus = statusLabel(snapshot, "Shader world live");
   }
 
-  private renderOverlay(world: WorldFrame, modules: ModuleFrame, snapshot: EngineSnapshot) {
+  private renderOverlay(world: WorldFrame, activations: BindingActivation[], snapshot: EngineSnapshot) {
     const ctx = this.overlayContext;
     const width = window.innerWidth;
     const height = window.innerHeight;
+    ctx.clearRect(0, 0, width, height);
+
+    const energy = activations.reduce((sum, a) => sum + a.value, 0);
+    const overlayStrength = clamp(world.aura + world.bloom + energy * 0.4, 0, 2);
+    if (overlayStrength <= 0.18) {
+      ctx.font = '11px "Segoe UI Variable Display", "Segoe UI", sans-serif';
+      ctx.fillStyle = "rgba(208,220,245,0.55)";
+      ctx.fillText(statusFooter(snapshot, activations), 22, height - 26);
+      return;
+    }
+
     const centerX = width * 0.5;
     const centerY = height * 0.5;
     const baseRadius = Math.min(width, height) * 0.13;
     const baseColor = colorFromHsv(world.hueBase, 0.6, 1);
     const accentColor = colorFromHsv(world.hueAccent, 0.72, 1);
 
-    ctx.clearRect(0, 0, width, height);
-
     const background = ctx.createRadialGradient(centerX, centerY, baseRadius * 0.5, centerX, centerY, width * 0.58);
-    background.addColorStop(0, rgba(baseColor, 0.14 + world.idle * 0.06));
+    background.addColorStop(0, rgba(baseColor, 0.1 + world.aura * 0.05));
     background.addColorStop(0.55, rgba(accentColor, 0.04 + world.bloom * 0.03));
     background.addColorStop(1, "rgba(0,0,0,0)");
     ctx.fillStyle = background;
     ctx.fillRect(0, 0, width, height);
 
-    ctx.strokeStyle = rgba(accentColor, 0.22 + world.pulse * 0.08);
-    ctx.lineWidth = 2.4;
-    for (let index = 0; index < 5; index += 1) {
-      const radius = baseRadius * (0.95 + index * 0.34 + world.pulse * 0.22);
+    ctx.strokeStyle = rgba(accentColor, 0.16 + overlayStrength * 0.06);
+    ctx.lineWidth = 2.2;
+    for (let index = 0; index < 4; index += 1) {
+      const radius = baseRadius * (0.95 + index * 0.34 + world.aura * 0.18);
       ctx.beginPath();
       ctx.ellipse(
         centerX,
@@ -344,50 +387,22 @@ export class WorldScene {
       ctx.stroke();
     }
 
-    const contourCount = 96;
-    ctx.strokeStyle = rgba(baseColor, 0.46 + world.bloom * 0.08);
-    ctx.lineWidth = 2.8;
-    ctx.beginPath();
-    for (let index = 0; index <= contourCount; index += 1) {
-      const angle = (index / contourCount) * Math.PI * 2;
-      const ripple =
-        Math.sin(angle * 4 + this.time * 0.78) * world.aura * baseRadius * 0.18 +
-        Math.sin(angle * 7 - this.time * 0.52) * modules.particles.energy * baseRadius * 0.08 +
-        Math.sin(angle * 13 + this.time * 1.2) * world.contour * baseRadius * 0.04;
-      const radius = baseRadius * (0.88 + world.pulse * 0.16) + ripple;
-      const x = centerX + Math.cos(angle) * radius;
-      const y = centerY + Math.sin(angle) * radius;
-      if (index === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    ctx.closePath();
-    ctx.stroke();
-
-    const flare = ctx.createRadialGradient(centerX, centerY, baseRadius * 0.08, centerX, centerY, baseRadius * (1.85 + world.pulse * 0.34));
-    flare.addColorStop(0, rgba(baseColor, 0.92));
-    flare.addColorStop(0.38, rgba(accentColor, 0.24 + world.bloom * 0.16));
-    flare.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = flare;
-    ctx.beginPath();
-    ctx.arc(centerX, centerY, baseRadius * (1.8 + world.aura * 0.22), 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.font = '12px "Segoe UI Variable Display", "Segoe UI", sans-serif';
-    ctx.fillStyle = "rgba(238,244,255,0.78)";
-    ctx.fillText(
-      `${snapshot.lanes.filter((lane) => lane.info.connected).length} lanes • ${snapshot.transport.sectionName ?? "Idle"} • ${snapshot.transport.bpm ? `${Math.round(snapshot.transport.bpm)} BPM` : "No BPM"}`,
-      22,
-      height - 26
-    );
+    ctx.font = '11px "Segoe UI Variable Display", "Segoe UI", sans-serif';
+    ctx.fillStyle = "rgba(218,228,250,0.7)";
+    ctx.fillText(statusFooter(snapshot, activations), 22, height - 26);
   }
 
-  private spawnPulseRing(strength: number) {
-    const ring = this.pulseRings.find((entry) => entry.age >= 1) ?? this.pulseRings[0];
+  private spawnPulseRing(bindingId: string, strength: number, colorHex: string, decayMs: number) {
+    let ring = this.pulseRings.find((entry) => entry.age >= 1);
+    if (!ring) {
+      ring = this.pulseRings.reduce((oldest, candidate) => (candidate.age > oldest.age ? candidate : oldest));
+    }
     ring.age = 0;
-    ring.strength = strength;
+    ring.strength = clamp(strength, 0, 2);
+    ring.bindingId = bindingId;
+    ring.decayRate = 1000 / clamp(decayMs, 50, 3000);
+    const material = ring.mesh.material as THREE.MeshBasicMaterial;
+    material.color.set(colorHex);
   }
 
   private setStatus(label: string) {
@@ -395,13 +410,24 @@ export class WorldScene {
   }
 }
 
-function statusLabel(snapshot: EngineSnapshot, fallback: string) {
+function statusLabel(snapshot: EngineSnapshot, activations: BindingActivation[]): string {
   const connected = snapshot.lanes.filter((lane) => lane.info.connected).length;
+  const bindings = activations.length;
   const bpm = snapshot.transport.bpm ? `${Math.round(snapshot.transport.bpm)} BPM` : "No BPM";
-  return connected > 0 ? `${connected} lanes • ${bpm} • ${snapshot.transport.isPlaying ? "playing" : "stopped"}` : fallback;
+  if (connected === 0 && bindings === 0) {
+    return "Idle — register lanes and add bindings";
+  }
+  return `${connected} lanes • ${bindings} bindings • ${bpm}`;
 }
 
-function colorFromHsv(h: number, s: number, v: number) {
+function statusFooter(snapshot: EngineSnapshot, activations: BindingActivation[]): string {
+  const bpm = snapshot.transport.bpm ? `${Math.round(snapshot.transport.bpm)} BPM` : "no clock";
+  const section = snapshot.transport.sectionName ?? "Idle";
+  const active = activations.filter((a) => a.value > 0.05 || a.trigger).length;
+  return `${snapshot.lanes.length} lanes • ${activations.length} bindings (${active} active) • ${section} • ${bpm}`;
+}
+
+function colorFromHsv(h: number, s: number, v: number): THREE.Color {
   const i = Math.floor(h * 6);
   const f = h * 6 - i;
   const p = v * (1 - s);
@@ -418,19 +444,23 @@ function colorFromHsv(h: number, s: number, v: number) {
   return new THREE.Color(r, g, b);
 }
 
-function rgba(color: THREE.Color, alpha: number) {
+function hexFromHsv(h: number, s: number, v: number): string {
+  return "#" + colorFromHsv(h, s, v).getHexString();
+}
+
+function rgba(color: THREE.Color, alpha: number): string {
   return `rgba(${Math.round(color.r * 255)}, ${Math.round(color.g * 255)}, ${Math.round(color.b * 255)}, ${alpha})`;
 }
 
-function clamp(value: number, min: number, max: number) {
+function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function fract(value: number) {
+function fract(value: number): number {
   return value - Math.floor(value);
 }
 
-function toErrorMessage(error: unknown) {
+function toErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
   }
@@ -447,8 +477,8 @@ const coreVertexShader = `
   void main() {
     vec3 displaced = position;
     displaced += normal * (
-      sin(position.y * 2.8 + uTime * 0.8) * (0.12 + uAura * 0.18) +
-      sin(position.x * 5.4 - uTime * 1.1) * (0.05 + uPulse * 0.14)
+      sin(position.y * 2.8 + uTime * 0.8) * (0.08 + uAura * 0.16) +
+      sin(position.x * 5.4 - uTime * 1.1) * (0.04 + uPulse * 0.12)
     );
     vNormal = normalize(normalMatrix * normal);
     vPosition = displaced;
@@ -471,9 +501,9 @@ const coreFragmentShader = `
     float fresnel = pow(1.0 - abs(dot(normalize(vNormal), vec3(0.0, 0.0, 1.0))), 1.7);
     float bands = 0.5 + 0.5 * sin(vPosition.y * 3.1 + uTime * 0.7 + vPosition.x * 0.5);
     float weave = 0.5 + 0.5 * sin(vPosition.z * 4.9 - uTime * 0.55 + uAura * 2.0);
-    vec3 color = mix(uBaseColor, uAccentColor, bands * (0.35 + uContrast * 0.25));
-    color = mix(color, uAccentColor, weave * (0.08 + uBloom * 0.18));
-    color += uAccentColor * fresnel * (0.28 + uPulse * 0.3 + uBloom * 0.32);
+    vec3 color = mix(uBaseColor, uAccentColor, bands * (0.3 + uContrast * 0.22));
+    color = mix(color, uAccentColor, weave * (0.06 + uBloom * 0.16));
+    color += uAccentColor * fresnel * (0.22 + uPulse * 0.28 + uBloom * 0.28);
     gl_FragColor = vec4(color, 1.0);
   }
 `;
@@ -485,7 +515,7 @@ const auraVertexShader = `
   uniform float uPulse;
 
   void main() {
-    vec3 displaced = position + normal * sin(position.y * 2.1 + uTime * 0.3) * (0.18 + uAura * 0.22 + uPulse * 0.08);
+    vec3 displaced = position + normal * sin(position.y * 2.1 + uTime * 0.3) * (0.14 + uAura * 0.2 + uPulse * 0.08);
     vNormal = normalize(normalMatrix * normal);
     gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
   }
@@ -499,7 +529,7 @@ const auraFragmentShader = `
 
   void main() {
     float fresnel = pow(1.0 - abs(dot(normalize(vNormal), vec3(0.0, 0.0, 1.0))), 2.3);
-    float alpha = fresnel * (0.08 + uAura * 0.22 + uPulse * 0.05);
+    float alpha = fresnel * (0.04 + uAura * 0.22 + uPulse * 0.05);
     gl_FragColor = vec4(uColor, alpha);
   }
 `;

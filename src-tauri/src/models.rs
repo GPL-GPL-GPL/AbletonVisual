@@ -16,6 +16,7 @@ impl Default for LaneRole {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneInfo {
+    pub lane_id: String,
     pub lane_name: String,
     pub role: LaneRole,
     pub track_name: String,
@@ -26,7 +27,7 @@ pub struct LaneInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneFrame {
-    pub lane_name: String,
+    pub lane_id: String,
     pub timestamp_ms: u64,
     pub level: f32,
     pub rms: f32,
@@ -54,7 +55,7 @@ pub enum LaneEventType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneEvent {
-    pub lane_name: String,
+    pub lane_id: String,
     pub timestamp_ms: u64,
     #[serde(rename = "type")]
     pub kind: LaneEventType,
@@ -138,9 +139,49 @@ pub struct LaneSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {
+    pub state: String,
+    pub session_id: String,
+    pub schema_version: u32,
+    pub peer: Option<String>,
+    pub reject_reason: Option<String>,
+    pub legacy_mode: bool,
+    pub last_hello_ms: Option<u64>,
+    pub last_welcome_ms: Option<u64>,
+}
+
+impl Default for SessionSnapshot {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            session_id: String::new(),
+            schema_version: 0,
+            peer: None,
+            reject_reason: None,
+            legacy_mode: false,
+            last_hello_ms: None,
+            last_welcome_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfSnapshot {
+    pub snapshot_hz: f32,
+    pub events_per_sec: f32,
+    pub packets_per_sec: f32,
+    pub parse_ok_count: u64,
+    pub parse_err_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
     pub lanes: Vec<LaneSnapshot>,
     pub transport: TransportFrame,
     pub debug: DebugSnapshot,
+    pub session: SessionSnapshot,
+    pub perf: PerfSnapshot,
     pub timestamp_ms: u64,
 }

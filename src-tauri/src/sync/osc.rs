@@ -6,6 +6,7 @@ use crate::models::{LaneEvent, LaneEventType, LaneFrame, LaneRole};
 #[derive(Debug, Clone)]
 pub enum SyncMessage {
     Register {
+        lane_id: String,
         lane_name: String,
         role: LaneRole,
         track_name: String,
@@ -23,11 +24,43 @@ pub enum SyncMessage {
         section_progress: f32,
     },
     Debug {
-        lane_name: String,
+        lane_id: String,
         level: String,
         message: String,
     },
+    Hello {
+        schema_version: u32,
+        hub_version: String,
+        hub_inbound_port: u16,
+        nonce: i32,
+    },
+    Bye {
+        session_id: String,
+        reason: String,
+    },
+    LaneRegister {
+        session_id: String,
+        lane_id: String,
+        lane_name: String,
+        claimed_role: LaneRole,
+        track_name: String,
+        nonce: i32,
+    },
+    Ping {
+        #[allow(dead_code)]
+        session_id: String,
+        seq: u32,
+        ts_ms: u64,
+    },
+    Pong {
+        #[allow(dead_code)]
+        session_id: String,
+        seq: u32,
+        #[allow(dead_code)]
+        ts_ms: u64,
+    },
 }
+
 
 pub fn parse_packet(bytes: &[u8]) -> Result<Vec<SyncMessage>> {
     let (_, packet) = rosc::decoder::decode_udp(bytes)?;
@@ -55,23 +88,23 @@ fn collect_messages(packet: OscPacket, messages: &mut Vec<SyncMessage>) -> Resul
 fn parse_message(message: OscMessage) -> Result<Option<SyncMessage>> {
     let args = message.args;
     let parsed = match normalize_addr(&message.addr) {
-        "/v2/lane/register" => {
-            if args.len() < 3 {
-                return Err(anyhow!("lane register requires 3 arguments"));
+        "/av/lane/register" => {
+            if args.len() < 4 {
+                return Err(anyhow!("lane register requires 4 arguments"));
             }
             Some(SyncMessage::Register {
-                lane_name: coerce_string(&args[0])?,
-                role: coerce_role(&args[1])?,
-                track_name: coerce_string(&args[2])?,
+                lane_id: coerce_string(&args[0])?,
+                lane_name: coerce_string(&args[1])?,
+                role: coerce_role(&args[2])?,
+                track_name: coerce_string(&args[3])?,
             })
         }
-        "/v2/lane/frame" => {
+        "/av/lane/frame" => {
             if args.len() < 14 {
                 return Err(anyhow!("lane frame requires 14 arguments"));
             }
-            let lane_name = coerce_string(&args[0])?;
             Some(SyncMessage::Frame(LaneFrame {
-                lane_name: lane_name.clone(),
+                lane_id: coerce_string(&args[0])?,
                 timestamp_ms: 0,
                 level: coerce_f32(&args[1])?,
                 rms: coerce_f32(&args[2])?,
@@ -88,18 +121,18 @@ fn parse_message(message: OscMessage) -> Result<Option<SyncMessage>> {
                 sustain: coerce_f32(&args[13])?,
             }))
         }
-        "/v2/lane/event" => {
+        "/av/lane/event" => {
             if args.len() < 3 {
                 return Err(anyhow!("lane event requires 3 arguments"));
             }
             Some(SyncMessage::Event(LaneEvent {
-                lane_name: coerce_string(&args[0])?,
+                lane_id: coerce_string(&args[0])?,
                 timestamp_ms: 0,
                 kind: coerce_event_type(&args[1])?,
                 strength: coerce_f32(&args[2])?,
             }))
         }
-        "/v2/master/transport" => {
+        "/av/master/transport" => {
             if args.len() < 4 {
                 return Err(anyhow!("master transport requires 4 arguments"));
             }
@@ -110,7 +143,7 @@ fn parse_message(message: OscMessage) -> Result<Option<SyncMessage>> {
                 bar_phase: coerce_f32(&args[3])?,
             })
         }
-        "/v2/master/section" => {
+        "/av/master/section" => {
             if args.len() < 2 {
                 return Err(anyhow!("master section requires 2 arguments"));
             }
@@ -119,14 +152,71 @@ fn parse_message(message: OscMessage) -> Result<Option<SyncMessage>> {
                 section_progress: coerce_f32(&args[1])?,
             })
         }
-        "/v2/debug" => {
+        "/av/debug" => {
             if args.len() < 3 {
                 return Err(anyhow!("debug requires 3 arguments"));
             }
             Some(SyncMessage::Debug {
-                lane_name: coerce_string(&args[0])?,
+                lane_id: coerce_string(&args[0])?,
                 level: coerce_string(&args[1])?,
                 message: coerce_string(&args[2])?,
+            })
+        }
+        "/av/hs/hello" => {
+            if args.len() < 4 {
+                return Err(anyhow!("hello requires 4 arguments"));
+            }
+            let port = coerce_f32(&args[2])?.round();
+            if !(1.0..=65535.0).contains(&port) {
+                return Err(anyhow!("hello hub_inbound_port out of range"));
+            }
+            Some(SyncMessage::Hello {
+                schema_version: coerce_f32(&args[0])?.round() as u32,
+                hub_version: coerce_string(&args[1])?,
+                hub_inbound_port: port as u16,
+                nonce: coerce_f32(&args[3])?.round() as i32,
+            })
+        }
+        "/av/hs/bye" => {
+            if args.len() < 2 {
+                return Err(anyhow!("bye requires 2 arguments"));
+            }
+            Some(SyncMessage::Bye {
+                session_id: coerce_string(&args[0])?,
+                reason: coerce_string(&args[1])?,
+            })
+        }
+        "/av/hs/lane_register" => {
+            if args.len() < 6 {
+                return Err(anyhow!("lane_register requires 6 arguments"));
+            }
+            Some(SyncMessage::LaneRegister {
+                session_id: coerce_string(&args[0])?,
+                lane_id: coerce_string(&args[1])?,
+                lane_name: coerce_string(&args[2])?,
+                claimed_role: coerce_role(&args[3])?,
+                track_name: coerce_string(&args[4])?,
+                nonce: coerce_f32(&args[5])?.round() as i32,
+            })
+        }
+        "/av/hs/ping" => {
+            if args.len() < 3 {
+                return Err(anyhow!("ping requires 3 arguments"));
+            }
+            Some(SyncMessage::Ping {
+                session_id: coerce_string(&args[0])?,
+                seq: coerce_f32(&args[1])?.round().max(0.0) as u32,
+                ts_ms: coerce_f32(&args[2])?.round().max(0.0) as u64,
+            })
+        }
+        "/av/hs/pong" => {
+            if args.len() < 3 {
+                return Err(anyhow!("pong requires 3 arguments"));
+            }
+            Some(SyncMessage::Pong {
+                session_id: coerce_string(&args[0])?,
+                seq: coerce_f32(&args[1])?.round().max(0.0) as u32,
+                ts_ms: coerce_f32(&args[2])?.round().max(0.0) as u64,
             })
         }
         _ => None,
@@ -209,8 +299,9 @@ mod tests {
     #[test]
     fn parses_lane_register_messages() {
         let packet = OscPacket::Message(OscMessage {
-            addr: "/v2/lane/register".into(),
+            addr: "/av/lane/register".into(),
             args: vec![
+                OscType::String("hats-id-001".into()),
                 OscType::String("Hats".into()),
                 OscType::String("lane".into()),
                 OscType::String("Hat Track".into()),
@@ -221,19 +312,20 @@ mod tests {
         assert!(matches!(
             parsed.first(),
             Some(SyncMessage::Register {
+                lane_id,
                 lane_name,
                 role: LaneRole::Lane,
                 track_name
-            }) if lane_name == "Hats" && track_name == "Hat Track"
+            }) if lane_id == "hats-id-001" && lane_name == "Hats" && track_name == "Hat Track"
         ));
     }
 
     #[test]
     fn parses_lane_frame_messages() {
         let packet = OscPacket::Message(OscMessage {
-            addr: "/v2/lane/frame".into(),
+            addr: "/av/lane/frame".into(),
             args: vec![
-                OscType::String("Bass".into()),
+                OscType::String("bass-id-001".into()),
                 OscType::Float(0.5),
                 OscType::Float(0.4),
                 OscType::Float(0.7),
@@ -251,7 +343,7 @@ mod tests {
         });
         let encoded = encoder::encode(&packet).expect("expected encoded packet");
         let parsed = parse_packet(&encoded).expect("expected parsed packet");
-        assert!(matches!(parsed.first(), Some(SyncMessage::Frame(frame)) if frame.lane_name == "Bass"));
+        assert!(matches!(parsed.first(), Some(SyncMessage::Frame(frame)) if frame.lane_id == "bass-id-001"));
     }
 
     #[test]
@@ -260,15 +352,15 @@ mod tests {
             timetag: (0, 1).into(),
             content: vec![
                 OscPacket::Message(OscMessage {
-                    addr: "/v2/lane/event".into(),
+                    addr: "/av/lane/event".into(),
                     args: vec![
-                        OscType::String("Kick".into()),
+                        OscType::String("kick-id-001".into()),
                         OscType::String("hit".into()),
                         OscType::String("0.9".into()),
                     ],
                 }),
                 OscPacket::Message(OscMessage {
-                    addr: "/v2/master/transport/list".into(),
+                    addr: "/av/master/transport/list".into(),
                     args: vec![
                         OscType::String("128".into()),
                         OscType::String("1".into()),
@@ -283,7 +375,7 @@ mod tests {
         assert!(matches!(
             parsed.first(),
             Some(SyncMessage::Event(event))
-                if event.lane_name == "Kick" && event.kind == LaneEventType::Hit
+                if event.lane_id == "kick-id-001" && event.kind == LaneEventType::Hit
         ));
         assert!(matches!(parsed.get(1), Some(SyncMessage::Transport { bpm: Some(value), .. }) if (*value - 128.0).abs() < f32::EPSILON));
     }

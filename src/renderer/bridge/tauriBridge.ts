@@ -8,6 +8,7 @@ type Unlisten = () => void;
 export interface SignalBridge {
   getEngineSnapshot(): Promise<EngineSnapshot>;
   onEngineSnapshot(listener: (snapshot: EngineSnapshot) => void): Promise<Unlisten>;
+  discoverLanes(): Promise<void>;
 }
 
 class TauriSignalBridge implements SignalBridge {
@@ -17,6 +18,10 @@ class TauriSignalBridge implements SignalBridge {
 
   async onEngineSnapshot(listener: (snapshot: EngineSnapshot) => void): Promise<Unlisten> {
     return listen<EngineSnapshot>("engine_snapshot", (event) => listener(event.payload));
+  }
+
+  async discoverLanes(): Promise<void> {
+    await invoke("discover_lanes");
   }
 }
 
